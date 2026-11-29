@@ -102,8 +102,9 @@ def update_driver(
     validate_route(db, school_id, session_id, payload.route_id)
     driver = find_driver(db, school_id, session_id, driver_id, lock=True)
     fields = payload.model_dump()
-    if "is_active" not in payload.model_fields_set:
-        fields.pop("is_active")
+    for optional_field in ("is_active", "email", "imei_number", "device_id"):
+        if optional_field not in payload.model_fields_set:
+            fields.pop(optional_field)
     for field, value in fields.items():
         setattr(driver, field, value)
     return save_driver(db, driver, "Driver or conductor updated")

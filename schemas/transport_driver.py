@@ -1,7 +1,7 @@
 from decimal import Decimal
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, PositiveInt, field_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, PositiveInt, field_validator, model_validator
 
 from schemas.enums import TransportStaffRole
 from schemas.transport_date import OptionalTransportDate, TransportDate
@@ -23,7 +23,7 @@ class TransportDriverAddress(BaseModel):
     pin_code: str = Field(min_length=1, max_length=20)
 
 
-class TransportDriverWrite(BaseModel):
+class TransportDriverFields(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
 
     first_name: Name
@@ -37,18 +37,23 @@ class TransportDriverWrite(BaseModel):
     date_of_birth: TransportDate
     is_active: bool = True
     role: TransportStaffRole
-    email: EmailStr = Field(max_length=255)
+    email: EmailStr | None = Field(default=None, max_length=255)
     licence_number: str | None = Field(default=None, max_length=100)
     joining_date: OptionalTransportDate = None
     licence_expiry_date: OptionalTransportDate = None
     aadhaar_number: str | None = Field(default=None, max_length=20)
     nationality: Name
-    imei_number: str = Field(pattern=r"^[0-9]{15}$")
-    device_id: Name
+    imei_number: str | None = Field(default=None, pattern=r"^[0-9]{15}$")
+    device_id: Name | None = None
     salary: Decimal | None = Field(default=None, ge=0, max_digits=12, decimal_places=2)
     permanent_address: TransportDriverAddress
     current_address: TransportDriverAddress
     route_id: PositiveInt | None = None
+
+    @field_validator("email", "imei_number", "licence_number", "device_id", mode="before")
+    @classmethod
+    def normalize_optional_text(cls, value):
+        return (value.strip() or None) if isinstance(value, str) else value
 
     @field_validator("role", mode="before")
     @classmethod
@@ -56,7 +61,15 @@ class TransportDriverWrite(BaseModel):
         return value.strip().lower() if isinstance(value, str) else value
 
 
-class TransportDriverResponse(TransportDriverWrite):
+class TransportDriverWrite(TransportDriverFields):
+    @model_validator(mode="after")
+    def require_driver_licence(self):
+        if self.role == TransportStaffRole.DRIVER and self.licence_number is None:
+            raise ValueError("Licence number is required when role is driver")
+        return self
+
+
+class TransportDriverResponse(TransportDriverFields):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
