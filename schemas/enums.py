@@ -1,6 +1,13 @@
 from enum import Enum
 
 
+class StudentStatus(str, Enum):
+    ACTIVE = "active"
+    INACTIVE = "inactive"
+    COMPLETED = "completed"
+    PROMOTED = "promoted"
+
+
 class StudentFeeStatus(str, Enum):
     UNPAID = "UNPAID"
     PARTIAL = "PARTIAL"
@@ -50,3 +57,19 @@ class LateFeeType(str, Enum):
 class FeeType(str, Enum):
     SCHOOL_FEE = "school_fee"
     TRANSPORT = "transport"
+
+
+class TransportStaffRole(str, Enum):
+    DRIVER = "driver"
+    CONDUCTOR = "conductor"
+
+
+class TransportVehicleLogType(str, Enum):
+    FUEL_REFILL = "fuel_refill"
+    SERVICING = "servicing"
+
+
+class TransportTripType(str, Enum):
+    PICKUP = "pickup"
+    DROP_OFF = "drop_off"
+    ROUND_TRIP = "round_trip"

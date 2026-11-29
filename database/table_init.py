@@ -25,6 +25,7 @@ from database.staff_account_table import migrate_user_accounts, migrate_staff_pr
 from database.school_permissions_table import allow_legacy_service_name_null
 from database.school_status_table import ensure_school_status
 from database.session_table import remove_legacy_session_year_index
+from database.transport_route_stop_table import migrate_transport_route_stop_mappings
 from database.staff_permission_table import rename_staff_module_id, add_staff_permission_actions
 from database.school_mapping_table import migrate_school_mapping_accounts
 from database.session_catalogs import migrate_session_catalogs
@@ -273,6 +274,7 @@ def ensure_all_tables(connection):
     merge_generation_settings(connection)
     ensure_late_fee_enabled_default(connection)
     if set(Base.metadata.tables).issubset(existing):
+        migrate_transport_route_stop_mappings(connection)
         _drop_legacy_session_month_date(connection)
         _normalize_session_month_format(connection)
         ensure_fee_assignment_section_column(connection)
@@ -308,6 +310,7 @@ def ensure_all_tables(connection):
         # Recheck within create_all after serializing concurrent initialization.
         acquire_transaction_lock(connection, 731904218)
     Base.metadata.create_all(bind=connection, checkfirst=True)
+    migrate_transport_route_stop_mappings(connection)
     migrate_student_fee_paid_amount(connection)
     _drop_legacy_session_month_date(connection)
     _normalize_session_month_format(connection)
