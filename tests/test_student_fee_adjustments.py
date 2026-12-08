@@ -20,6 +20,7 @@ from models.student_carry_forward import StudentCarryForward
 from models.student_fee import StudentFee, StudentFeeHead
 from models.student_fee_adjustment import StudentFeeAdjustment
 from models.session import Session as SchoolSession
+from schemas.student_fee import display_payment_timestamp
 
 
 class StudentFeeDiscountTests(unittest.TestCase):
@@ -630,9 +631,33 @@ class StudentFeeDiscountTests(unittest.TestCase):
         list_url = f'{url}/cheque_payments'
         pending = self.client.get(list_url, params=student_scope | {'status': 'PENDING'})
         self.assertEqual(pending.json()['data'], [cheque])
-        retry = self.client.post(url, params=scope, json=payload | {'cheque_number': '000124'})
+        submission_day = display_payment_timestamp(datetime.fromisoformat(cheque['created_at'])).date().isoformat()
+        screen_url = f'{url}/cheque_payment_list'
+        screen_params = scope | {'start_date': submission_day, 'end_date': submission_day}
+        screen = self.client.get(screen_url, params=screen_params)
+        self.assertEqual(screen.status_code, 200, screen.text)
+        processing = screen.json()['processing_cheques']
+        self.assertEqual(processing['total'], 1)
+        row = processing['data'][0]
+        self.assertEqual((row['serial_number'], row['cheque_id'], row['date']), (1, cheque['id'], submission_day))
+        self.assertEqual((row['student_name'], row['father_name'], row['class_name']), ('Student', 'Father', 'Test'))
+        self.assertEqual(Decimal(row['amount']), Decimal('70'))
+        self.assertEqual(row['actions'], ['SUCCESS', 'BOUNCED'])
+        self.assertEqual(screen.json()['cheque_payment_list']['total'], 0)
+        retry = self.client.post(url, params=scope, json=payload | {
+            'cheque_number': '000124', 'tag': 'Bulk Upload',
+        })
         self.assertEqual(retry.status_code, 201, retry.text)
-        second_url = f"{list_url}/{retry.json()['data']['id']}"
+        bulk_id = retry.json()['data']['id']
+        for tag in (None, 'all', 'ALL', 'Bulk'):
+            params = screen_params if tag is None else screen_params | {'tag': tag}
+            expected_ids = [bulk_id] if tag == 'Bulk' else [bulk_id, cheque['id']]
+            screen = self.client.get(screen_url, params=params)
+            self.assertEqual(screen.status_code, 200, screen.text)
+            processing = screen.json()['processing_cheques']
+            self.assertEqual(processing['total'], len(expected_ids))
+            self.assertEqual([row['cheque_id'] for row in processing['data']], expected_ids)
+        second_url = f"{list_url}/{bulk_id}"
         for _ in range(2):
             cleared = self.client.patch(f"{list_url}/{cheque['id']}", params=scope, json={'status': 'SUCCESS'})
             self.assertEqual(cleared.status_code, 200, cleared.text)
@@ -642,6 +667,22 @@ class StudentFeeDiscountTests(unittest.TestCase):
         bounced = self.client.patch(second_url, params=scope, json={'status': 'BOUNCED'})
         self.assertEqual(bounced.status_code, 200, bounced.text)
         self.assertEqual(bounced.json()['data']['status'], 'BOUNCED')
+        for status, total in (('all', 2), ('cleared', 1), ('rejected', 1)):
+            result = self.client.get(screen_url, params=screen_params | {'status': status}).json()
+            self.assertEqual(result['processing_cheques']['total'], 0)
+            self.assertEqual(result['cheque_payment_list']['total'], total)
+            if status != 'all':
+                row = result['cheque_payment_list']['data'][0]
+                self.assertEqual(row['payment_status'], status)
+                self.assertEqual(row['actions'], [])
+                expected_receipt = cleared.json()['data']['receipt_number'] if status == 'cleared' else None
+                self.assertEqual(row['receipt_number'], expected_receipt)
+        bulk_resolved = self.client.get(screen_url, params=screen_params | {'tag': 'Bulk'}).json()['cheque_payment_list']
+        self.assertEqual(bulk_resolved['total'], 1)
+        self.assertEqual([row['cheque_id'] for row in bulk_resolved['data']], [bulk_id])
+        page = self.client.get(screen_url, params=screen_params | {'offset': 1, 'limit': 1}).json()
+        self.assertEqual(page['cheque_payment_list']['total'], 2)
+        self.assertEqual([row['serial_number'] for row in page['cheque_payment_list']['data']], [2])
         fee = self.client.get(url, params=student_scope).json()['data'][0]
         self.assertEqual((fee['paid_amount'], fee['due_amount'], fee['status']), ('70.00', '30.00', 'PARTIAL'))
         after = self.client.get(adjustments_url, params=student_scope).json()['data']

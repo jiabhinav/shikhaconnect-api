@@ -1,17 +1,21 @@
 import hmac
 import json
 import unittest
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from unittest.mock import patch
 
 import catalog_setup
 import test_sessions
 import test_student_carry_forwards
+from models.class_section import SchoolClass, Section
 from models.fee_head import FeeHead
 from models.generation_settings import FeeGenerationSettings
+from models.student import Student
 from models.student_carry_forward import StudentCarryForward
-from models.student_fee import StudentFee, StudentFeeHead
+from models.student_fee import StudentFee, StudentFeeHead, StudentFeeReceipt
 from routers.razorpay_payments import RazorpayClient
+from utils.dates import payment_timezone
 
 
 class RazorpayPaymentTests(unittest.TestCase):
@@ -40,7 +44,7 @@ class RazorpayPaymentTests(unittest.TestCase):
         base = '/schools/student_fees'
         url = f'{base}/razorpay'
         scope = {'school_id': 1, 'session_id': 1}
-        payload = {'student_id': student_id, 'months': [
+        payload = {'student_id': student_id, 'source': 'app', 'months': [
             {'fee_month': '2025-01', 'payment_amount': '120.00', 'late_fee_payment_amount': '5.50'},
         ]}
         payment = {'id': 'pay_example', 'order_id': 'order_example', 'currency': 'INR', 'amount': 12550}
@@ -93,3 +97,118 @@ class RazorpayPaymentTests(unittest.TestCase):
         self.assertEqual(paid['receipt_number'], 'First/00001')
         balance = self.client.get('/schools/fee_payments', params=scope | {'student_id': student_id}).json()['data'][0]
         self.assertEqual(balance['late_fee_paid_amount'], '5.50')
+
+        receipt = self.db.query(StudentFeeReceipt).one()
+        receipt_date = receipt.payment_date.isoformat()
+        payments = self.client.get(f'{base}/payment_list', params=scope | {
+            'start_date': receipt_date, 'end_date': receipt_date, 'source': 'app',
+        })
+        self.assertEqual(payments.status_code, 200, payments.text)
+        self.assertEqual(payments.json()['data'][0]['receipt_id'], receipt.id)
+        self.assertEqual(payments.json()['data'][0]['source'], 'app')
+        self.assertEqual(payments.json()['summary']['online']['amount'], '125.50')
+
+    def test_payment_list_summarizes_all_matching_receipts_before_pagination(self):
+        student_id = self.make_student(1, 1, '001')
+        other_student_id = self.make_student(2, 2, '002')
+        payment_day = date(2025, 1, 15)
+        for number, school, session, student, day, mode, amount, source in (
+            ('1', 1, 1, student_id, payment_day, 'Cash', 75, None),
+            ('2', 1, 1, student_id, payment_day, 'Razorpay', 25, 'web'),
+            ('3', 1, 1, student_id, date(2025, 1, 16), 'Cheque', 90, None),
+            ('4', 2, 2, other_student_id, payment_day, 'Cash', 90, None),
+        ):
+            self.db.add(StudentFeeReceipt(
+                school_id=school, session_id=session, student_id=student,
+                receipt_number=number, payment_date=day, payment_mode=mode,
+                payment_amount=amount, source=source, payment_details={'description': 'Paid'},
+            ))
+        self.db.commit()
+
+        url = '/schools/student_fees/payment_list'
+        params = {'school_id': 1, 'session_id': 1, 'start_date': payment_day.isoformat(),
+                  'end_date': payment_day.isoformat(), 'limit': 1}
+        response = self.client.get(url, params=params)
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertEqual(result['total'], 2)
+        self.assertEqual(result['summary']['total_amount'], '100.00')
+        self.assertEqual(result['summary']['cash'], {'amount': '75.00', 'percentage': '75.00'})
+        self.assertEqual(result['summary']['online'], {'amount': '25.00', 'percentage': '25.00'})
+        self.assertEqual(len(result['data']), 1)
+        row = result['data'][0]
+        self.assertEqual((row['receipt_number'], row['notes'], row['student_name'], row['class_name']),
+                         ('2', 'Paid', 'Student', 'Test'))
+
+        cashier = self.client.get(url, params=params | {'source': 'cashier'}).json()
+        self.assertEqual(cashier['total'], 1)
+        self.assertEqual(cashier['data'][0]['receipt_number'], '1')
+        self.assertEqual(cashier['summary']['total_amount'], '75.00')
+        empty = self.client.get(url, params=params | {'source': 'app'}).json()
+        self.assertEqual(empty['data'], [])
+        self.assertEqual(empty['summary']['total_amount'], '0.00')
+        self.assertEqual(self.client.get(url, params=params | {'end_date': '2025-01-14'}).status_code, 422)
+
+    def test_payment_list_filters_receipts_and_summary_by_class_and_section(self):
+        first_id = self.make_student(1, 1, '001')
+        second_id = self.make_student(1, 1, '002')
+        third_id = self.make_student(1, 1, '003')
+        second_class = SchoolClass(school_id=1, session_id=1, name='Second', class_order=2)
+        sections = [
+            Section(school_id=1, session_id=1, name='A'),
+            Section(school_id=1, session_id=1, name='B'),
+        ]
+        self.db.add_all([second_class, *sections])
+        self.db.flush()
+        first, second, third = [self.db.get(Student, student_id) for student_id in (first_id, second_id, third_id)]
+        third.class_id = second_class.id
+        first.section_id = third.section_id = sections[0].id
+        second.section_id = sections[1].id
+        day = date(2025, 1, 15)
+        for student_id, amount in ((first_id, 10), (second_id, 20), (third_id, 40)):
+            self.db.add(StudentFeeReceipt(
+                school_id=1, session_id=1, student_id=student_id, receipt_number=str(student_id),
+                payment_date=day, payment_mode='Cash', payment_amount=amount,
+            ))
+        self.db.commit()
+
+        url = '/schools/student_fees/payment_list'
+        params = {'school_id': 1, 'session_id': 1, 'start_date': day.isoformat(), 'end_date': day.isoformat()}
+        for filters, student_ids, amount in (
+            ({'class_id': first.class_id}, {first_id, second_id}, '30.00'),
+            ({'section_id': first.section_id}, {first_id, third_id}, '50.00'),
+            ({'class_id': first.class_id, 'section_id': first.section_id}, {first_id}, '10.00'),
+        ):
+            with self.subTest(filters=filters):
+                response = self.client.get(url, params=params | filters)
+                self.assertEqual(response.status_code, 200, response.text)
+                result = response.json()
+                self.assertEqual(result['total'], len(student_ids))
+                self.assertEqual({row['student_id'] for row in result['data']}, student_ids)
+                self.assertEqual(result['summary']['total_amount'], amount)
+
+    def test_payment_list_defaults_to_today_without_dates(self):
+        student_id = self.make_student(1, 1, '001')
+        today = datetime.now(payment_timezone()).date()
+        yesterday = today - timedelta(days=1)
+        for day, amount in ((today, 25), (yesterday, 75)):
+            self.db.add(StudentFeeReceipt(
+                school_id=1, session_id=1, student_id=student_id, receipt_number=day.isoformat(),
+                payment_date=day, payment_mode='Cash', payment_amount=amount,
+            ))
+        self.db.commit()
+
+        url = '/schools/student_fees/payment_list'
+        scope = {'school_id': 1, 'session_id': 1}
+        for dates, expected_day, expected_amount in (
+            ({}, today, '25.00'),
+            ({'start_date': yesterday.isoformat()}, yesterday, '75.00'),
+            ({'end_date': yesterday.isoformat()}, yesterday, '75.00'),
+        ):
+            with self.subTest(dates=dates):
+                response = self.client.get(url, params=scope | dates)
+                self.assertEqual(response.status_code, 200, response.text)
+                result = response.json()
+                self.assertEqual(result['total'], 1)
+                self.assertEqual(result['data'][0]['payment_date'], expected_day.isoformat())
+                self.assertEqual(result['summary']['total_amount'], expected_amount)

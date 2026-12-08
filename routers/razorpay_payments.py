@@ -30,6 +30,7 @@ class RazorpayOrderWrite(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     student_id: int = Field(gt=0)
+    source: Literal["app", "web"] | None = None
     months: list[StudentFeeMonthPayment] = Field(max_length=12)
     late_fee_payment_amount: Decimal = Field(default=Decimal("0.00"), ge=0, max_digits=16, decimal_places=2)
 
@@ -124,7 +125,7 @@ def create_order(
         raise HTTPException(502, "Razorpay returned an invalid order")
     db.add(StudentFeeRazorpayOrder(
         school_id=school_id, session_id=session_id, student_id=payload.student_id,
-        razorpay_order_id=order_id, amount=amount,
+        razorpay_order_id=order_id, amount=amount, source=payload.source,
         months=[month.model_dump(mode="json") for month in payload.months],
         late_fee_payment_amount=payload.late_fee_payment_amount,
     ))
@@ -181,7 +182,7 @@ def post_captured_payment(db, order, payment):
             student_id=order.student_id, months=order.months, late_fee_payment_amount=order.late_fee_payment_amount,
         )
         *_, order.receipt_number = apply_student_fee_payment(
-            db, order.school_id, order.session_id, allocation, gateway_mode=PaymentMode.RAZORPAY,
+            db, order.school_id, order.session_id, allocation, gateway_mode=PaymentMode.RAZORPAY, source=order.source,
         )
         order.razorpay_payment_id = payment_id
         order.posted_at = datetime.now(timezone.utc)

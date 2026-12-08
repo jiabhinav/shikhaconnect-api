@@ -497,3 +497,75 @@ class FeePaymentStatusListResult(BaseModel):
     @property
     def total_payable_amount(self) -> Decimal:
         return sum((month.payable_amount for month in self.data), Decimal("0.00"))
+
+
+PaymentSource = Literal["app", "web", "cashier"]
+
+
+class PaymentListRow(BaseModel):
+    receipt_id: int
+    receipt_number: str
+    payment_date: date
+    student_id: int
+    admission_number: str | None
+    student_name: str
+    father_name: str
+    class_name: str | None
+    payment_method: str | None
+    amount: Decimal
+    collected_by: str | None
+    notes: str | None
+    source: PaymentSource | None
+
+
+class PaymentMethodTotal(BaseModel):
+    amount: Decimal
+    percentage: Decimal
+
+
+class PaymentListSummary(BaseModel):
+    total_amount: Decimal
+    cash: PaymentMethodTotal
+    online: PaymentMethodTotal
+    cheque: PaymentMethodTotal
+    bank_deposit: PaymentMethodTotal
+    other: PaymentMethodTotal
+
+
+class PaymentListResult(BaseModel):
+    status: Literal["success"] = "success"
+    total: int
+    offset: int
+    limit: int
+    summary: PaymentListSummary
+    data: list[PaymentListRow]
+
+
+class ChequePaymentScreenRow(BaseModel):
+    serial_number: int
+    cheque_id: int
+    cheque_number: str
+    date: date
+    student_id: int
+    student_name: str
+    father_name: str
+    class_name: str | None
+    description: str | None
+    amount: Decimal
+    payment_status: Literal["processing", "cleared", "rejected"]
+    collected_by: str | None
+    actions: list[Literal["SUCCESS", "BOUNCED"]]
+    receipt_number: str | None
+
+
+class ChequePaymentScreenPage(BaseModel):
+    total: int
+    offset: int
+    limit: int
+    data: list[ChequePaymentScreenRow]
+
+
+class ChequePaymentScreenResult(BaseModel):
+    status: Literal["success"] = "success"
+    processing_cheques: ChequePaymentScreenPage
+    cheque_payment_list: ChequePaymentScreenPage

@@ -197,7 +197,7 @@ def fee_payment_integrity_conflict(exc):
 
 def apply_student_fee_payment(
     db, school_id, session_id, payload, *, validate_only=False, gateway_mode=None,
-    imported_receipt=None, eligible_months=None, payment_date=None,
+    imported_receipt=None, eligible_months=None, payment_date=None, source=None,
 ):
     payment_mode = gateway_mode or payload.payment_mode
     student = db.query(Student.id).filter_by(
@@ -390,6 +390,7 @@ def apply_student_fee_payment(
             receipt_number=receipt_number, payment_date=posted_at.astimezone(payment_timezone()).date(),
             payment_at=posted_at, payment_amount=collected_amount, payment_details=details.model_dump(mode="json"),
             payment_mode=payment_mode, collected_by=payload.collected_by, tag=payload.tag,
+            source=source if gateway_mode else "cashier",
         ))
     return list(records.values()), fee_head_paid, carry_forward_paid, penalty_paid, allocations, receipt_number
 

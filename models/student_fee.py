@@ -34,6 +34,7 @@ class StudentFeeReceipt(Base):
     collected_by = Column(String(255), nullable=True)
     tag = Column(String(50), nullable=True)
     payment_details = Column(JSON, nullable=True)
+    source = Column(String(10), nullable=True)
 
 
 class StudentFee(Base):
@@ -134,6 +135,7 @@ class StudentFeeRazorpayOrder(Base):
     session_id = Column(Integer, ForeignKey("sessions.id", ondelete="RESTRICT"), nullable=False, index=True)
     student_id = Column(Integer, ForeignKey("students.id", ondelete="CASCADE"), nullable=False, index=True)
     receipt_number = Column(String(125), nullable=True)
+    source = Column(String(10), nullable=True)
     razorpay_order_id = Column(String(100), nullable=False, unique=True)
     razorpay_payment_id = Column(String(100), nullable=True, unique=True)
     amount = Column(BigInteger, nullable=False)

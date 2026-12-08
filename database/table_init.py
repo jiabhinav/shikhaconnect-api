@@ -221,8 +221,8 @@ def add_student_fee_payment_columns(connection, existing):
     for table, fields in (
         ("student_fees", payment_fields),
         ("student_fee_cheque_payments", payment_fields),
-        ("student_fee_razorpay_orders", [("receipt_number", "VARCHAR(125)")]),
-        ("student_fee_receipts", [("payment_at", timestamp), ("payment_details", "JSON")]),
+        ("student_fee_razorpay_orders", [("receipt_number", "VARCHAR(125)"), ("source", "VARCHAR(10)")]),
+        ("student_fee_receipts", [("payment_at", timestamp), ("payment_details", "JSON"), ("source", "VARCHAR(10)")]),
     ):
         if table not in existing:
             continue
