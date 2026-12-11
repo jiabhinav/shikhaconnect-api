@@ -181,7 +181,7 @@ def promotion_balance(db, scope, session, as_of, *, lock_carry=True):
     if lock_carry:
         carry_query = carry_query.with_for_update()
     carry = carry_query.one_or_none()
-    balances = fee_payment_months(db, **scope, include_pending_discounts=True, for_promotion=True)
+    balances = fee_payment_months(db, **scope, include_pending_discounts=True, match_student_assignment=True)
     settings = late_fee_settings(db, scope)
     recorded_late_fees = {
         row.fee_month: row for row in db.query(StudentFeeLatePayment).filter_by(**scope)

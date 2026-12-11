@@ -656,7 +656,7 @@ def late_fee_settings(db, scope):
 
 def fee_payment_months(
     db, school_id, session_id, student_id, *, months=None, exclude_adjustment_id=None,
-    include_pending_discounts=False, for_promotion=False,
+    include_pending_discounts=False, match_student_assignment=False,
 ):
     student = db.query(Student.id, Student.class_id, Student.section_id, Student.fee_category_name).filter_by(
         id=student_id, school_id=school_id, session_id=session_id,
@@ -681,7 +681,7 @@ def fee_payment_months(
         FeeAssignment.session_id == session_id,
         FeeAssignment.class_id == student.class_id,
     ).all()
-    if for_promotion:
+    if match_student_assignment:
         category_ids = None
         if student.fee_category_name:
             category_ids = {row.id for row in db.query(FeeCategory.id).filter(
@@ -735,7 +735,7 @@ def fee_payment_months(
                     'payable_amount': line.net_amount + line.adjustment_discount_amount,
                 }
 
-        if for_promotion and record and not record.fee_heads and record.net_amount > 0:
+        if match_student_assignment and record and not record.fee_heads and record.net_amount > 0:
             # Legacy monthly records can store principal without a fee-head breakdown.
             month_heads = {None: {
                 'fee_head_id': None, 'fee_head_name': 'Fee principal',
