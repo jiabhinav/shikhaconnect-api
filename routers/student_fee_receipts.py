@@ -8,21 +8,32 @@ from sqlalchemy import and_, case, func, or_
 from sqlalchemy.orm import Session
 
 from dependencies.auth import get_current_user
-from models.class_section import SchoolClass
+from dependencies.db import get_db_session
+from models.school import School
+from models.class_section import SchoolClass, Section
 from models.school_mapping import SchoolMapping, SchoolMappingStatus
 from models.student import Student
 from models.student_fee import StudentFee, StudentFeeChequePayment, StudentFeeReceipt
-from models.user import User, UserRole
+from models.staff import Staff
+from models.user import LoginUser, User, UserRole, UserStatus
 from routers.fee_structures import fee_structure_school
 from schemas.enums import PaymentMode
 from schemas.student_fee import (
-    ChequePaymentScreenResult, PaymentListResult, StudentFeeChequeResponse, StudentFeeReceiptListResult,
-    display_payment_timestamp,
+    CashierListResult, ChequePaymentScreenResult, PaymentListResult, StudentFeeChequeResponse, StudentFeeReceiptListResult,
+    FeeStudentSearchResult, StudentPaymentHistoryResult, display_payment_timestamp,
 )
 from utils.dates import payment_timezone
 
 
 router = APIRouter(tags=["Configure Fees"])
+
+
+def student_name_match(term):
+    return and_(*(or_(
+        Student.first_name.icontains(part, autoescape=True),
+        Student.middle_name.icontains(part, autoescape=True),
+        Student.last_name.icontains(part, autoescape=True),
+    ) for part in term.split()))
 
 
 def payment_day_start(day):
@@ -37,6 +48,7 @@ def list_student_fee_receipts(
     end_date: date | None = None,
     class_id: int | None = Query(None, gt=0),
     section_id: int | None = Query(None, gt=0),
+    student_id: int | None = Query(None, gt=0, description="Exact internal student ID"),
     search: str | None = Query(None, max_length=250),
     offset: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=200),
@@ -51,6 +63,8 @@ def list_student_fee_receipts(
         StudentFee.academic_session_id == session_id,
         StudentFee.receipt_number.is_not(None),
     )
+    if student_id is not None:
+        query = query.filter(StudentFee.student_id == student_id)
     if start_date is not None or end_date is not None:
         query = query.filter(StudentFee.payment_date.is_not(None))
     if start_date is not None and start_date > date.min:
@@ -66,13 +80,8 @@ def list_student_fee_receipts(
     if section_id is not None:
         query = query.filter(Student.section_id == section_id)
     if term:
-        name_match = and_(*(or_(
-            Student.first_name.icontains(part, autoescape=True),
-            Student.middle_name.icontains(part, autoescape=True),
-            Student.last_name.icontains(part, autoescape=True),
-        ) for part in term.split()))
         conditions = [
-            name_match,
+            student_name_match(term),
             Student.admission_number.icontains(term, autoescape=True),
             StudentFee.receipt_number.icontains(term, autoescape=True),
         ]
@@ -112,6 +121,10 @@ def payment_list_school(
     db: Session = Depends(fee_structure_school),
     user: User = Depends(get_current_user),
 ):
+    return require_payment_access(school_id, db, user)
+
+
+def require_payment_access(school_id: int, db: Session, user: User):
     if user.role != UserRole.SUPER_ADMIN:
         if user.role not in (UserRole.ADMIN, UserRole.SUB_ADMIN) or db.query(SchoolMapping.id).filter_by(
             school_id=school_id, user_id=user.login_user_id, status=SchoolMappingStatus.ACTIVE,
@@ -120,101 +133,283 @@ def payment_list_school(
     return db
 
 
+@router.get("/student_fees/cashier_list", response_model=CashierListResult)
+def list_fee_cashiers(
+    school_id: int,
+    db: Session = Depends(get_db_session),
+    user: User = Depends(get_current_user),
+):
+    """List active school cashiers by login ID, including staff with job-specific roles."""
+    require_payment_access(school_id, db, user)
+    if db.query(School.id).filter_by(id=school_id).first() is None:
+        raise HTTPException(404, "School not found")
+    return {"data": school_cashiers(db, school_id)}
+
+
+def school_cashiers(db: Session, school_id: int):
+    assigned = db.query(SchoolMapping.user_id).filter_by(
+        school_id=school_id, status=SchoolMappingStatus.ACTIVE,
+    )
+    staff = db.query(Staff.login_user_id).filter_by(school_id=school_id)
+    accounts = db.query(
+        LoginUser.id, LoginUser.first_name, LoginUser.middle_name, LoginUser.last_name, LoginUser.role,
+        LoginUser.id.in_(assigned).label("assigned"), LoginUser.id.in_(staff).label("is_staff"),
+    ).filter(
+        LoginUser.status == UserStatus.ACTIVE,
+        or_(LoginUser.id.in_(assigned), LoginUser.id.in_(staff)),
+    ).order_by(LoginUser.first_name, LoginUser.last_name, LoginUser.id)
+    data = []
+    for account in accounts:
+        if account.role == UserRole.SUPER_ADMIN:
+            continue
+        if account.role in (UserRole.ADMIN, UserRole.SUB_ADMIN):
+            if not account.assigned:
+                continue
+            role = account.role.value
+        elif account.is_staff:
+            role = "Staff"
+        else:
+            continue
+        name = " ".join(part.strip() for part in (
+            account.first_name, account.middle_name, account.last_name,
+        ) if part and part.strip())
+        data.append({"user_id": account.id, "name": name or f"{role} #{account.id}", "role": role})
+    return data
+
+
+@router.get("/student_fees/student_search", response_model=FeeStudentSearchResult)
+def search_fee_students(
+    school_id: int,
+    session_id: int,
+    search: str | None = Query(None, max_length=250),
+    class_id: int | None = Query(None, gt=0),
+    section_id: int | None = Query(None, gt=0),
+    include_total: bool = Query(True, description="Set false for autocomplete to skip counting matches"),
+    offset: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    db: Session = Depends(payment_list_school),
+):
+    """Search by admission number, mobile or name, or select both class and section."""
+    term = (search or "").strip()
+    if not term and (class_id is None or section_id is None):
+        raise HTTPException(422, "Enter a search term or select both class and section")
+
+    query = db.query(Student).filter_by(school_id=school_id, session_id=session_id)
+    if class_id is not None:
+        query = query.filter(Student.class_id == class_id)
+    if section_id is not None:
+        query = query.filter(Student.section_id == section_id)
+    if term:
+        query = query.filter(or_(
+            Student.admission_number.icontains(term, autoescape=True),
+            Student.mobile_number.contains(term, autoescape=True),
+            student_name_match(term),
+        ))
+
+    # Limit student rows before looking up class and section labels.
+    columns = [
+        Student.id, Student.first_name, Student.middle_name, Student.last_name,
+        Student.admission_number, Student.mobile_number, Student.class_id, Student.section_id,
+    ]
+    if include_total:
+        columns.append(func.count().over().label("total_records"))
+
+    def name_order(student):
+        return (func.lower(student.first_name), func.lower(student.middle_name),
+                func.lower(student.last_name), student.id)
+
+    page = query.with_entities(*columns).order_by(*name_order(Student)).offset(offset).limit(limit).subquery()
+    rows = db.query(
+        page, SchoolClass.name.label("class_name"), Section.name.label("section_name"),
+    ).outerjoin(SchoolClass, SchoolClass.id == page.c.class_id).outerjoin(
+        Section, Section.id == page.c.section_id,
+    ).order_by(*name_order(page.c)).all()
+
+    total = None
+    if include_total:
+        # An offset beyond the last match leaves no row carrying the window count.
+        total = rows[0].total_records if rows else (query.count() if offset else 0)
+    return {
+        "total_records": total, "offset": offset, "limit": limit,
+        "data": [{
+            "student_id": row.id,
+            "student_name": " ".join(filter(None, (row.first_name, row.middle_name, row.last_name))),
+            "admission_number": row.admission_number,
+            "mobile_number": row.mobile_number,
+            "class_id": row.class_id,
+            "class_name": row.class_name,
+            "section_id": row.section_id,
+            "section_name": row.section_name,
+        } for row in rows],
+    }
+
+
+def receipt_source():
+    receipt = StudentFeeReceipt
+    return case(
+        (receipt.source.is_not(None), receipt.source),
+        (receipt.payment_mode == PaymentMode.RAZORPAY, None),
+        else_="cashier",
+    )
+
+
+@router.get("/student_fees/payment_history", response_model=StudentPaymentHistoryResult)
+def student_payment_history(
+    school_id: int,
+    session_id: int,
+    student_id: int = Query(..., gt=0),
+    start_date: date | None = None,
+    end_date: date | None = None,
+    offset: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    db: Session = Depends(payment_list_school),
+):
+    """Return individual transactions, including pending and bounced cheques."""
+    if start_date and end_date and start_date > end_date:
+        raise HTTPException(422, "end_date must be on or after start_date")
+
+    receipt = StudentFeeReceipt
+    query = db.query(receipt, receipt_source()).filter_by(
+        school_id=school_id, session_id=session_id, student_id=student_id,
+    )
+    if start_date:
+        query = query.filter(receipt.payment_date >= start_date)
+    if end_date:
+        query = query.filter(receipt.payment_date <= end_date)
+    rows = query.order_by(
+        receipt.payment_date.desc(), receipt.payment_at.desc().nulls_last(), receipt.id.desc(),
+    ).offset(offset).limit(limit).all()
+
+    data = []
+    for row, source in rows:
+        details = row.payment_details or {}
+        data.append({
+            "id": row.id,
+            "school_id": row.school_id,
+            "academic_session_id": row.session_id,
+            "student_id": row.student_id,
+            "receipt_number": row.receipt_number,
+            "payment_date": display_payment_timestamp(row.payment_at) if row.payment_at else row.payment_date,
+            "payment_amount": row.payment_amount,
+            "paid_amount": row.payment_amount if row.status == "PAID" else Decimal("0.00"),
+            "source": source,
+            "payment_mode": row.payment_mode,
+            "collected_by": row.collected_by,
+            "tag": row.tag,
+            "description": details.get("description"),
+            "status": row.status,
+            "fee_status": details.get("status"),
+            "fee_months": [item["fee_month"] for item in details.get("payment_data", [])],
+        })
+    return {"offset": offset, "limit": limit, "data": data}
+
+
 @router.get("/student_fees/payment_list", response_model=PaymentListResult)
 def list_student_fee_payments(
     school_id: int,
     session_id: int,
     start_date: date | None = None,
     end_date: date | None = None,
-    source: Literal["all", "app", "web", "cashier"] = "all",
+    source: Literal["all", "app", "web", "offline", "cashier"] = "all",
+    cashier_id: int | None = Query(None, gt=0),
     class_id: int | None = Query(None, gt=0),
     section_id: int | None = Query(None, gt=0),
     offset: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=200),
     db: Session = Depends(payment_list_school),
 ):
-    """List posted receipts for an inclusive date range, defaulting to today."""
+    """Without dates, list the full session for cashiers and today for other sources."""
     if start_date is None and end_date is None:
-        start_date = end_date = datetime.now(payment_timezone()).date()
-    elif start_date is None:
-        start_date = end_date
-    elif end_date is None:
-        end_date = start_date
-
-    if start_date > end_date:
-        raise HTTPException(422, "end_date must be on or after start_date")
+        if source != "cashier":
+            start_date = end_date = datetime.now(payment_timezone()).date()
+    else:
+        start_date = start_date or end_date
+        end_date = end_date or start_date
+        if start_date > end_date:
+            raise HTTPException(422, "end_date must be on or after start_date")
 
     receipt = StudentFeeReceipt
-    payment_source = case(
-        (receipt.source.is_not(None), receipt.source),
-        (receipt.payment_mode == PaymentMode.RAZORPAY, None),
-        else_="cashier",
-    )
+    payment_source = receipt_source()
     query = db.query(receipt).join(Student, and_(
         Student.id == receipt.student_id, Student.school_id == receipt.school_id,
     )).filter(
         receipt.school_id == school_id,
         receipt.session_id == session_id,
-        receipt.payment_date.between(start_date, end_date),
     )
+    if start_date is not None:
+        query = query.filter(receipt.payment_date.between(start_date, end_date))
     if source != "all":
         query = query.filter(payment_source == source)
+    if cashier_id is not None:
+        cashier = next((item for item in school_cashiers(db, school_id) if item["user_id"] == cashier_id), None)
+        if cashier is None:
+            raise HTTPException(422, "Select an active cashier from this school")
+        # Historical receipts store the collector as text, sometimes without the role suffix.
+        name = cashier["name"].lower()
+        names = {name, name.removesuffix(" " + cashier["role"].lower()).strip()}
+        query = query.filter(func.lower(func.trim(receipt.collected_by)).in_(names))
     if class_id is not None:
         query = query.filter(Student.class_id == class_id)
     if section_id is not None:
         query = query.filter(Student.section_id == section_id)
 
     groups = query.with_entities(
-        receipt.payment_mode, func.count(receipt.id), func.sum(receipt.payment_amount),
-    ).group_by(receipt.payment_mode).all()
+        receipt.payment_mode, receipt.status, func.count(receipt.id), func.sum(receipt.payment_amount),
+    ).group_by(receipt.payment_mode, receipt.status).all()
     amounts = {name: Decimal("0.00") for name in ("cash", "online", "cheque", "bank_deposit", "other")}
-    for mode, _, amount in groups:
-        amounts[PAYMENT_METHOD_GROUPS.get(mode, "other")] += amount
+    total_records = 0
+    for mode, status, count, amount in groups:
+        total_records += count
+        if status == "PAID" or (mode == PaymentMode.CHEQUE and status == "PENDING"):
+            amounts[PAYMENT_METHOD_GROUPS.get(mode, "other")] += amount
 
     total_amount = sum(amounts.values(), Decimal("0.00"))
     summary = {
         name: {
             "amount": amount,
-            "percentage": (amount * 100 / total_amount).quantize(Decimal("0.01")) if total_amount else Decimal("0"),
+            "percentage": (amount * 100 / total_amount).quantize(Decimal("0.01")) if total_amount else Decimal("0.00"),
         }
         for name, amount in amounts.items()
     }
 
-    rows = query.outerjoin(SchoolClass, and_(
+    payments = query.outerjoin(SchoolClass, and_(
         SchoolClass.id == Student.class_id, SchoolClass.school_id == Student.school_id,
     )).with_entities(
-        receipt.id, receipt.receipt_number, receipt.payment_date, receipt.student_id,
+        receipt.id, receipt.receipt_number, receipt.status, receipt.payment_date, receipt.student_id,
         receipt.payment_mode, receipt.payment_amount, receipt.collected_by,
         receipt.payment_details["description"].as_string().label("notes"),
         Student.admission_number, Student.first_name, Student.middle_name, Student.last_name,
         Student.father_name, SchoolClass.name.label("class_name"), payment_source.label("source"),
     ).order_by(
         receipt.payment_date.desc(), receipt.payment_at.desc().nulls_last(), receipt.id.desc(),
-    ).offset(offset).limit(limit).all()
+    )
+    rows = payments.offset(offset).limit(limit).all()
 
     return {
-        "total": sum(count for _, count, _ in groups),
+        "total": total_records,
         "offset": offset,
         "limit": limit,
         "summary": {"total_amount": total_amount, **summary},
-        "data": [
-            {
-                "receipt_id": row.id,
-                "receipt_number": row.receipt_number,
-                "payment_date": row.payment_date,
-                "student_id": row.student_id,
-                "admission_number": row.admission_number,
-                "student_name": " ".join(filter(None, (row.first_name, row.middle_name, row.last_name))),
-                "father_name": row.father_name,
-                "class_name": row.class_name,
-                "payment_method": row.payment_mode,
-                "amount": row.payment_amount,
-                "collected_by": row.collected_by,
-                "notes": row.notes,
-                "source": row.source,
-            }
-            for row in rows
-        ],
+        "data": [payment_list_row(row) for row in rows],
+    }
+
+
+def payment_list_row(row):
+    return {
+        "receipt_id": row.id,
+        "status": row.status,
+        "receipt_number": row.receipt_number,
+        "payment_date": row.payment_date,
+        "student_id": row.student_id,
+        "admission_number": row.admission_number,
+        "student_name": " ".join(filter(None, (row.first_name, row.middle_name, row.last_name))),
+        "father_name": row.father_name,
+        "class_name": row.class_name,
+        "payment_method": row.payment_mode,
+        "amount": row.payment_amount,
+        "collected_by": row.collected_by,
+        "notes": row.notes,
+        "source": row.source,
     }
 
 
@@ -285,6 +480,6 @@ def cheque_payment_page(query, offset, limit):
             "payment_status": CHEQUE_DISPLAY_STATUSES[item.status],
             "collected_by": item.collected_by,
             "actions": ["SUCCESS", "BOUNCED"] if item.status == "PENDING" else [],
-            "receipt_number": item.receipt_number if item.status == "SUCCESS" else None,
+            "receipt_number": item.receipt_number,
         })
     return {"total": query.count(), "offset": offset, "limit": limit, "data": data}

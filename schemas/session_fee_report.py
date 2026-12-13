@@ -43,3 +43,45 @@ class StudentSuggestion(BaseModel):
 
 class StudentSuggestionResult(BaseModel):
     data: list[StudentSuggestion]
+
+
+class DiscountReportSummary(BaseModel):
+    total_discount_amount: Decimal
+
+
+class DiscountReportRow(BaseModel):
+    serial_number: int
+    student_id: int
+    class_id: int
+    class_name: str | None
+    section_id: int | None
+    section_name: str | None
+    admission_number: str | None
+    student_name: str
+    months: str
+    discount_amount: Decimal
+
+
+class DiscountReportResult(BaseModel):
+    summary: DiscountReportSummary
+    total: int
+    offset: int
+    limit: int
+    data: list[DiscountReportRow]
+
+
+class ReportDropdownOption(BaseModel):
+    id: int
+    name: str
+
+
+class ReportFilterChoice(BaseModel):
+    value: str
+    label: str
+
+
+class DiscountReportFilters(BaseModel):
+    classes: list[ReportDropdownOption]
+    sections: list[ReportDropdownOption]
+    admission_types: list[ReportFilterChoice]
+    student_statuses: list[ReportFilterChoice]

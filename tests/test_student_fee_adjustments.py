@@ -242,6 +242,114 @@ class StudentFeeDiscountTests(unittest.TestCase):
         self.assertEqual(july.receipt_number, '2025-2026/000092')
         self.assertEqual(self.db.execute(text("SELECT COUNT(*) FROM student_fee_receipt_counters")).scalar_one(), 0)
 
+    def test_payment_resolves_session_from_student_in_school(self):
+        student_id = self.make_student(1, 1, '004001')
+        self.add_monthly_fee_head(student_id, '2025-05', 5600)
+        self.db.commit()
+        url = '/schools/student_fees'
+        params = self.client.app.openapi()['paths'][url]['post']['parameters']
+        self.assertEqual([p['name'] for p in params if p['in'] == 'query'], ['school_id'])
+        payload = {
+            'student_id': student_id, 'payment_mode': 'Cash', 'payment_source': 'offline',
+            'months': [{'fee_month': '2025-05', 'payment_amount': 100}],
+        }
+        for invalid in ({'school_id': 2}, {'school_id': 1, 'session_id': 2}):
+            self.assertEqual(self.client.post(url, params=invalid, json=payload).status_code, 404)
+        response = self.client.post(url, params={'school_id': 1}, json=payload)
+        self.assertEqual(response.status_code, 201, response.text)
+        row = response.json()['data'][0]
+        self.assertEqual(row['academic_session_id'], 1)
+        self.assertEqual(Decimal(row['paid_amount']), 100)
+
+    def test_payment_source_on_student_fee_post(self):
+        scope = {'school_id': 1, 'session_id': 1}
+        student_id = self.make_student(1, 1, '004001')
+        self.add_monthly_fee_head(student_id, '2025-05', 5600)
+        self.db.commit()
+        for mode, fields, expected in (
+            ('Cash', {'payment_source': 'offline'}, 'offline'),
+            ('UPI', {'payment_source': 'cashier'}, 'cashier'),
+            ('UPI', {}, 'cashier'), ('UPI', {'payment_source': 'Web'}, 'web'),
+            ('UPI', {'payment_source': 'app'}, 'app'), ('Cash', {'payment_source': 'web'}, 'cashier'),
+        ):
+            response = self.client.post('/schools/student_fees', params=scope, json={
+                'student_id': student_id, 'payment_mode': mode, **fields,
+                'months': [{'fee_month': '2025-05', 'payment_amount': 100}],
+            })
+            self.assertEqual(response.status_code, 201, response.text)
+            self.assertEqual(response.json()['payment_source'], expected)
+            self.assertEqual(response.json()['payment_status'], 'PAID')
+            for endpoint in ('payment_history', 'receipts'):
+                result = self.client.get('/schools/student_fees/' + endpoint,
+                                         params=scope | {'student_id': student_id})
+                self.assertEqual(result.json()['data'][0]['source'], expected)
+
+    def test_fee_student_search(self):
+        scope = {'school_id': 1, 'session_id': 1}
+        student_id = self.make_student(1, 1, '004016')
+        other_id = self.make_student(1, 1, '004017')
+        student = self.db.get(Student, student_id)
+        student.first_name, student.middle_name, student.last_name = 'Aayat', 'Noor', 'Khan'
+        student.mobile_number = '9876543210'
+        self.db.get(Student, other_id).mobile_number = '1111111111'
+        section = Section(**scope, name='A')
+        self.db.add(section)
+        self.db.flush()
+        student.section_id = section.id
+        self.db.commit()
+        url = '/schools/student_fees/student_search'
+        group = {'class_id': student.class_id, 'section_id': section.id}
+        for filters in ({'search': '004016'}, {'search': '9876543210'}, {'search': 'aAyat Khan'},
+                        group, group | {'search': '401'}):
+            response = self.client.get(url, params=scope | filters)
+            self.assertEqual(response.status_code, 200, response.text)
+            result = response.json()
+            self.assertEqual(result['total_records'], 1)
+            self.assertEqual(result['data'][0]['student_id'], student_id)
+            self.assertEqual(result['data'][0]['student_name'], 'Aayat Noor Khan')
+            self.assertEqual(result['data'][0]['section_name'], 'A')
+        params = scope | {'search': '00401', 'limit': 1}
+        first = self.client.get(url, params=params).json()
+        self.assertEqual(first['total_records'], 2)
+        fast = self.client.get(url, params=params | {'include_total': False}).json()
+        self.assertEqual(fast, first | {'total_records': None})
+        empty = self.client.get(url, params=params | {'offset': 2}).json()
+        self.assertEqual(empty['total_records'], 2)
+        self.assertEqual(empty['data'], [])
+        for filters in ({'search': '%'}, group | {'search': '004017'}, group | {'class_id': 99999}):
+            self.assertEqual(self.client.get(url, params=scope | filters).json()['data'], [])
+        for filters in ({}, {'search': '  '}, {'class_id': student.class_id}, {'section_id': section.id}):
+            self.assertEqual(self.client.get(url, params=scope | filters).status_code, 422)
+
+    def test_payment_history_keeps_same_month_installments_separate(self):
+        scope = {'school_id': 1, 'session_id': 1}
+        student_id = self.make_student(1, 1, '004001')
+        other = self.make_student(1, 1, '004002')
+        self.add_monthly_fee_head(student_id, '2025-05', 5600)
+        self.db.commit()
+        for number, amount in [('A', 1000), ('B', 350)]:
+            response = self.client.post('/schools/student_fees/bulk-upload', params=scope, json={
+                'admission_number': '004001', 'recieptNo': number, 'payment_amount': amount,
+                'payment_mode': 'Cash', 'payment_date': '12-06-2025',
+            })
+            self.assertEqual(response.status_code, 201, response.text)
+
+        url = '/schools/student_fees/payment_history'
+        params = scope | {'student_id': student_id}
+        response = self.client.get(url, params=params)
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertNotIn('total', result)
+        rows = result['data']
+        self.assertEqual([(r['receipt_number'], r['paid_amount']) for r in rows],
+                         [('B', '350.00'), ('A', '1000.00')])
+        for row in rows:
+            self.assertEqual(row['fee_months'], ['2025-05'])
+            self.assertNotIn('total_amount', row)
+        self.assertEqual(self.client.get(url, params=scope | {'student_id': other}).json()['data'], [])
+        page = self.client.get(url, params=params | {'offset': 1, 'limit': 1})
+        self.assertEqual(page.json()['data'], rows[1:])
+
     def test_receipt_list_returns_only_student_fee_rows_with_optional_filters(self):
         scope = {'school_id': 1, 'session_id': 1}
         student_id = self.make_student(1, 1, '004001')
@@ -308,12 +416,18 @@ class StudentFeeDiscountTests(unittest.TestCase):
         self.assertEqual([row['receipt_number'] for row in by_date['data']], ['import/00002'])
         self.assertEqual(datetime.fromisoformat(by_date['data'][0]['payment_date']).strftime('%H:%M'), '14:30')
         self.assertEqual(receipts(class_id=student.class_id, section_id=section.id)['total'], 2)
-        self.assertEqual(receipts(search='004001')['total'], 2)
+        history = receipts(student_id=student_id)
+        self.assertEqual(history['total'], 2)
+        self.assertEqual(history, receipts(search='004001'))
+        self.assertEqual(receipts(student_id=student_id, start_date='2025-06-13'), by_date)
+        self.assertEqual(receipts(student_id=legacy_student_id, search='004001')['total'], 0)
+        self.assertEqual(self.client.get(url, params=scope | {'student_id': 0}).status_code, 422)
         self.assertEqual(receipts(search='aayat arbeea')['total'], 2)
         self.assertEqual(receipts(search='IMPORT/00002')['data'][0]['paid_amount'], '75.00')
         exact = receipts(search='₹100.00')['data'][0]
         self.assertEqual(exact['receipt_number'], 'import/00001')
         self.assertEqual(exact['description'], 'Imported installment')
+        self.assertEqual(exact['source'], 'cashier')
         self.assertEqual(set(exact), set(StudentFee.__table__.columns.keys()))
         legacy = receipts(search='legacy')['data'][0]
         self.assertEqual(Decimal(legacy['paid_amount']), 40)
@@ -479,14 +593,16 @@ class StudentFeeDiscountTests(unittest.TestCase):
         self.assertEqual(Decimal(balance.json()['total_accepted_payment']), 6900)
         remainder = self.client.post(
             url, params=scope, json=payload | {
+                'payment_source': 'offline',
                 'payment_mode': 'Cheque', 'cheque_number': '00120', 'late_fee_payment_amount': 120, 'tag': 'Bulk Upload',
                 'months': [{'fee_month': '2025-01', 'payment_amount': 0}],
             },
         )
         self.assertEqual(remainder.status_code, 201, remainder.text)
+        self.assertEqual(remainder.json()['payment_source'], 'offline')
         cheque = remainder.json()['data']
         self.assertEqual(cheque['status'], 'PENDING')
-        self.assertIsNone(cheque['receipt_number'])
+        self.assertEqual(cheque['receipt_number'], 'First/00002')
         self.assertEqual(cheque['tag'], 'Bulk Upload')
         self.assertEqual(
             self.client.get('/schools/fee_payments', params=student_scope).json()['data'][0]['late_fee_paid_amount'], '1000.00',
@@ -495,6 +611,7 @@ class StudentFeeDiscountTests(unittest.TestCase):
             f"{url}/cheque_payments/{cheque['id']}", params=scope, json={'status': 'SUCCESS'},
         )
         self.assertEqual(cleared.status_code, 200, cleared.text)
+        self.assertEqual(cleared.json()['payment_source'], 'offline')
         self.assertEqual(cleared.json()['data']['receipt_number'], 'First/00002')
         settled = self.client.get('/schools/fee_payments', params=student_scope).json()['data'][0]
         self.assertEqual(settled['late_fee_paid_amount'], '1120.00')
@@ -624,6 +741,21 @@ class StudentFeeDiscountTests(unittest.TestCase):
         cheque = response.json()['data']
         self.assertEqual((cheque['status'], cheque['cheque_number']), ('PENDING', '000123'))
         self.assertEqual(Decimal(cheque['payment_amount']), Decimal('70'))
+        self.assertEqual(response.json()['payment_status'], 'PENDING')
+        history_url = f'{url}/payment_history'
+        receipt, = self.client.get(history_url, params=student_scope).json()['data']
+        self.assertEqual(receipt['status'], 'PENDING')
+        self.assertEqual(receipt['receipt_number'], 'First/00001')
+        self.assertEqual(cheque['receipt_number'], receipt['receipt_number'])
+        self.assertEqual((receipt['payment_amount'], receipt['paid_amount']), ('70.00', '0.00'))
+        self.assertEqual(receipt['fee_months'], ['2025-01'])
+        payments = self.client.get(f'{url}/payment_list', params=scope | {'source': 'cashier'}).json()
+        self.assertEqual(payments['data'][0]['status'], 'PENDING')
+        self.assertNotIn('cheque_payment_list', payments['summary'])
+        self.assertEqual(payments['summary']['cheque'], {'amount': '70.00', 'percentage': '100.00'})
+        self.assertEqual(payments['summary']['total_amount'], '70.00')
+        from routers.session_fee_reports import collection_totals
+        self.assertEqual(collection_totals(self.db, 1, 1)['cheque_collection'], 0)
         self.assertEqual(self.client.get(url, params=student_scope).json()['data'][0]['paid_amount'], '0.00')
         before = self.client.get(adjustments_url, params=student_scope).json()['data']
         self.assertTrue(all(row['editable'] for row in before))
@@ -642,6 +774,7 @@ class StudentFeeDiscountTests(unittest.TestCase):
         self.assertEqual((row['serial_number'], row['cheque_id'], row['date']), (1, cheque['id'], submission_day))
         self.assertEqual((row['student_name'], row['father_name'], row['class_name']), ('Student', 'Father', 'Test'))
         self.assertEqual(Decimal(row['amount']), Decimal('70'))
+        self.assertEqual(row['receipt_number'], cheque['receipt_number'])
         self.assertEqual(row['actions'], ['SUCCESS', 'BOUNCED'])
         self.assertEqual(screen.json()['cheque_payment_list']['total'], 0)
         retry = self.client.post(url, params=scope, json=payload | {
@@ -649,6 +782,7 @@ class StudentFeeDiscountTests(unittest.TestCase):
         })
         self.assertEqual(retry.status_code, 201, retry.text)
         bulk_id = retry.json()['data']['id']
+        self.assertEqual(retry.json()['data']['receipt_number'], 'First/00002')
         for tag in (None, 'all', 'ALL', 'Bulk'):
             params = screen_params if tag is None else screen_params | {'tag': tag}
             expected_ids = [bulk_id] if tag == 'Bulk' else [bulk_id, cheque['id']]
@@ -662,11 +796,31 @@ class StudentFeeDiscountTests(unittest.TestCase):
             cleared = self.client.patch(f"{list_url}/{cheque['id']}", params=scope, json={'status': 'SUCCESS'})
             self.assertEqual(cleared.status_code, 200, cleared.text)
             self.assertEqual(cleared.json()['data']['status'], 'SUCCESS')
+            self.assertEqual(cleared.json()['data']['receipt_number'], cheque['receipt_number'])
+        mixed = self.client.get(f'{url}/payment_list', params=scope | {'source': 'cashier', 'limit': 1}).json()
+        self.assertEqual(mixed['summary']['cheque']['amount'], '140.00')
+        self.assertEqual(mixed['summary']['total_amount'], '140.00')
         excess = self.client.patch(second_url, params=scope, json={'status': 'SUCCESS'})
         self.assertEqual(excess.status_code, 422, excess.text)
         bounced = self.client.patch(second_url, params=scope, json={'status': 'BOUNCED'})
         self.assertEqual(bounced.status_code, 200, bounced.text)
         self.assertEqual(bounced.json()['data']['status'], 'BOUNCED')
+        self.assertEqual(bounced.json()['payment_status'], 'BOUNCED')
+        self.assertEqual(cleared.json()['payment_status'], 'PAID')
+        history = self.client.get(history_url, params=student_scope).json()['data']
+        self.assertEqual(len(history), 2)
+        by_status = {entry['status']: entry for entry in history}
+        self.assertEqual(by_status['PAID']['id'], receipt['id'])
+        self.assertEqual(by_status['PAID']['receipt_number'], cleared.json()['data']['receipt_number'])
+        self.assertEqual(by_status['PAID']['fee_status'], 'PARTIAL')
+        self.assertEqual(by_status['BOUNCED']['receipt_number'], 'First/00002')
+        self.assertEqual(by_status['BOUNCED']['paid_amount'], '0.00')
+        self.assertEqual(collection_totals(self.db, 1, 1)['cheque_collection'], 70)
+        payments = self.client.get(f'{url}/payment_list', params=scope | {'source': 'cashier'}).json()
+        self.assertEqual(payments['total'], 2)
+        self.assertEqual(Decimal(payments['summary']['total_amount']), 70)
+        self.assertEqual(payments['summary']['cheque']['amount'], '70.00')
+        self.assertNotIn('cheque_payment_list', payments['summary'])
         for status, total in (('all', 2), ('cleared', 1), ('rejected', 1)):
             result = self.client.get(screen_url, params=screen_params | {'status': status}).json()
             self.assertEqual(result['processing_cheques']['total'], 0)
@@ -675,7 +829,7 @@ class StudentFeeDiscountTests(unittest.TestCase):
                 row = result['cheque_payment_list']['data'][0]
                 self.assertEqual(row['payment_status'], status)
                 self.assertEqual(row['actions'], [])
-                expected_receipt = cleared.json()['data']['receipt_number'] if status == 'cleared' else None
+                expected_receipt = 'First/00001' if status == 'cleared' else 'First/00002'
                 self.assertEqual(row['receipt_number'], expected_receipt)
         bulk_resolved = self.client.get(screen_url, params=screen_params | {'tag': 'Bulk'}).json()['cheque_payment_list']
         self.assertEqual(bulk_resolved['total'], 1)

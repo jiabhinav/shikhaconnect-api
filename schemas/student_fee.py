@@ -2,7 +2,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from typing import Annotated, Literal
 
-from pydantic import AfterValidator, AliasChoices, BaseModel, ConfigDict, Field, StringConstraints, computed_field, field_validator, model_validator
+from pydantic import AfterValidator, AliasChoices, BeforeValidator, BaseModel, ConfigDict, Field, StringConstraints, computed_field, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 from schemas.enums import FeeAdjustmentFrequency, FeeAdjustmentStatus, FeeDiscountType, LateFeeType, PaymentMode, StudentFeeStatus
 
@@ -47,14 +47,41 @@ def calculate_student_fee_status(net_amount: Decimal, paid_amount: Decimal) -> S
     return StudentFeeStatus.PARTIAL
 
 
+PaymentSource = Literal["app", "web", "offline", "cashier"]
+
+
+def normalize_payment_source(value):
+    return value.strip().lower() if isinstance(value, str) else value
+
+
+OnlinePaymentSource = Annotated[Literal["app", "web"], BeforeValidator(normalize_payment_source)]
+
+
 class StudentFeePaymentDetails(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+    payment_source: Annotated[Literal["app", "web", "offline"], BeforeValidator(normalize_payment_source)] | None = Field(
+        default=None, description="Choose app, web or offline. Omit for cashier payments.",
+    )
 
     late_fee_payment_amount: Decimal = Field(default=Decimal("0.00"), ge=0, max_digits=16, decimal_places=2)
     payment_mode: PaymentMode | None = None
     cheque_number: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)] | None = None
     description: str | None = Field(default=None, max_length=1000)
     collected_by: str | None = Field(default=None, max_length=255)
+
+    @field_validator("payment_source", mode="before")
+    @classmethod
+    def accept_legacy_cashier(cls, value):
+        return None if normalize_payment_source(value) == "cashier" else value
+
+    @property
+    def resolved_payment_source(self) -> PaymentSource:
+        if self.payment_source == "offline":
+            return "offline"
+        if self.payment_mode in (PaymentMode.CASH, PaymentMode.CHEQUE):
+            return "cashier"
+        return self.payment_source or "cashier"
 
     @field_validator("cheque_number", mode="before")
     @classmethod
@@ -286,7 +313,12 @@ class StudentFeeListResult(BaseModel):
     data: list[StudentFeeResponse]
 
 
+ReceiptStatus = Literal["PENDING", "PAID", "BOUNCED"]
+
+
 class StudentFeePaymentResult(StudentFeeListResult):
+    payment_status: ReceiptStatus | None = None
+    payment_source: PaymentSource | None
     receipt_number: str | None = None
     payment_date: PaymentTimestamp | None = None
     balances: list["FeePaymentMonthStatus"]
@@ -340,6 +372,12 @@ class StudentFeeChequeResponse(BaseModel):
 
 
 class StudentFeeChequeResult(BaseModel):
+    @computed_field
+    @property
+    def payment_status(self) -> ReceiptStatus:
+        return "PAID" if self.data.status == "SUCCESS" else self.data.status
+
+    payment_source: Literal["offline", "cashier"] = "cashier"
     status: str = "success"
     message: str
     data: StudentFeeChequeResponse
@@ -356,12 +394,61 @@ class StudentFeeReceiptDetails(BaseModel):
     payment_data: list[StudentFeeTableRecord] = Field(default_factory=list)
 
 
+class FeeStudentOption(BaseModel):
+    student_id: int
+    student_name: str
+    admission_number: str | None
+    mobile_number: str
+    class_id: int
+    class_name: str | None
+    section_id: int | None
+    section_name: str | None
+
+
+class FeeStudentSearchResult(BaseModel):
+    status: str = "success"
+    total_records: int | None
+    offset: int
+    limit: int
+    data: list[FeeStudentOption]
+
+
+class StudentPaymentHistoryRow(BaseModel):
+    source: PaymentSource | None
+    id: int
+    school_id: int
+    academic_session_id: int
+    student_id: int
+    receipt_number: str | None
+    status: ReceiptStatus
+    payment_date: datetime | date
+    payment_amount: Decimal
+    paid_amount: Decimal
+    payment_mode: str | None
+    collected_by: str | None
+    tag: str | None
+    description: str | None
+    fee_status: str | None
+    fee_months: list[str]
+
+
+class StudentPaymentHistoryResult(BaseModel):
+    status: str = "success"
+    offset: int
+    limit: int
+    data: list[StudentPaymentHistoryRow]
+
+
+class StudentFeeReceiptRow(StudentFeeTableRecord):
+    source: PaymentSource | None
+
+
 class StudentFeeReceiptListResult(BaseModel):
     status: str = "success"
     total: int
     offset: int
     limit: int
-    data: list[StudentFeeTableRecord]
+    data: list[StudentFeeReceiptRow]
 
 
 class StudentFeeBulkRowResult(BaseModel):
@@ -499,12 +586,10 @@ class FeePaymentStatusListResult(BaseModel):
         return sum((month.payable_amount for month in self.data), Decimal("0.00"))
 
 
-PaymentSource = Literal["app", "web", "cashier"]
-
-
 class PaymentListRow(BaseModel):
     receipt_id: int
-    receipt_number: str
+    receipt_number: str | None
+    status: ReceiptStatus
     payment_date: date
     student_id: int
     admission_number: str | None
@@ -524,10 +609,10 @@ class PaymentMethodTotal(BaseModel):
 
 
 class PaymentListSummary(BaseModel):
-    total_amount: Decimal
+    total_amount: Decimal = Field(description="Paid receipts plus pending cheques. Bounced cheques are excluded.")
     cash: PaymentMethodTotal
     online: PaymentMethodTotal
-    cheque: PaymentMethodTotal
+    cheque: PaymentMethodTotal = Field(description="Paid and pending cheques. All percentages use paid payments plus pending cheques.")
     bank_deposit: PaymentMethodTotal
     other: PaymentMethodTotal
 
@@ -569,3 +654,14 @@ class ChequePaymentScreenResult(BaseModel):
     status: Literal["success"] = "success"
     processing_cheques: ChequePaymentScreenPage
     cheque_payment_list: ChequePaymentScreenPage
+
+
+class CashierOption(BaseModel):
+    user_id: int
+    name: str
+    role: Literal["Admin", "Sub Admin", "Staff"]
+
+
+class CashierListResult(BaseModel):
+    status: str = "success"
+    data: list[CashierOption]

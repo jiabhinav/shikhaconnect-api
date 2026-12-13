@@ -18,6 +18,8 @@ class StudentFeeReceipt(Base):
     __tablename__ = "student_fee_receipts"
     __table_args__ = (
         CheckConstraint("payment_amount > 0", name="ck_student_fee_receipt_amount_positive"),
+        CheckConstraint("status IN ('PAID', 'PENDING', 'BOUNCED')", name="ck_student_fee_receipt_status"),
+        Index("uq_student_fee_receipt_cheque", "cheque_payment_id", unique=True),
         Index("ix_student_fee_receipt_scope_date", "school_id", "session_id", "payment_date"),
         Index("ix_student_fee_receipt_scope_number", "school_id", "session_id", "student_id", "receipt_number"),
     )
@@ -26,7 +28,9 @@ class StudentFeeReceipt(Base):
     school_id = Column(Integer, ForeignKey("schools.id", ondelete="CASCADE"), nullable=False)
     session_id = Column(Integer, ForeignKey("sessions.id", ondelete="RESTRICT"), nullable=False)
     student_id = Column(Integer, ForeignKey("students.id", ondelete="CASCADE"), nullable=False)
-    receipt_number = Column(String(125), nullable=False)
+    receipt_number = Column(String(125), nullable=True)
+    status = Column(String(10), nullable=False, server_default="PAID")
+    cheque_payment_id = Column(Integer, ForeignKey("student_fee_cheque_payments.id", ondelete="SET NULL"))
     payment_date = Column(Date, nullable=False)
     payment_at = Column(DateTime(timezone=True), nullable=True)
     payment_amount = Column(Numeric(18, 2), nullable=False)
@@ -59,6 +63,7 @@ class StudentFee(Base):
     late_fee_amount = Column(Numeric(16, 2), CheckConstraint("late_fee_amount >= 0"), nullable=False, server_default="0")
     status = Column(String(10), nullable=False, default="UNPAID")
     receipt_number = Column(String(125), nullable=True)
+    source = Column(String(10), nullable=True)
     payment_date = Column(DateTime(timezone=True), nullable=True)
     tag = Column(String(50), nullable=True)
     payment_mode = Column(String(50), nullable=True)
@@ -117,6 +122,7 @@ class StudentFeeChequePayment(Base):
     receipt_number = Column(String(125), nullable=True)
     payment_date = Column(DateTime(timezone=True), nullable=True)
     tag = Column(String(50), nullable=True)
+    source = Column(String(10), nullable=True)
     cheque_number = Column(String(100), nullable=False)
     months = Column(JSON, nullable=False)
     late_fee_payment_amount = Column(Numeric(16, 2), nullable=False, server_default="0")

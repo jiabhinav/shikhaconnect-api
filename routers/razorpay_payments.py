@@ -7,7 +7,7 @@ from typing import Annotated, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import AliasChoices, BaseModel, BeforeValidator, ConfigDict, Field, ValidationError, model_validator
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
@@ -20,7 +20,7 @@ from models.user import User, UserRole
 from routers.fee_assignments import apply_student_fee_payment
 from routers.fee_structures import fee_structure_school
 from schemas.enums import PaymentMode
-from schemas.student_fee import StudentFeeMonthPayment, StudentFeeWrite
+from schemas.student_fee import OnlinePaymentSource, StudentFeeMonthPayment, StudentFeeWrite
 from utils.razorpay import RazorpayClient, RazorpaySettings
 
 router = APIRouter(prefix="/student_fees/razorpay", tags=["Configure Fees"])
@@ -30,7 +30,9 @@ class RazorpayOrderWrite(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     student_id: int = Field(gt=0)
-    source: Literal["app", "web"] | None = None
+    source: OnlinePaymentSource | None = Field(
+        default=None, validation_alias=AliasChoices("payment_source", "source"),
+    )
     months: list[StudentFeeMonthPayment] = Field(max_length=12)
     late_fee_payment_amount: Decimal = Field(default=Decimal("0.00"), ge=0, max_digits=16, decimal_places=2)
 
@@ -125,7 +127,7 @@ def create_order(
         raise HTTPException(502, "Razorpay returned an invalid order")
     db.add(StudentFeeRazorpayOrder(
         school_id=school_id, session_id=session_id, student_id=payload.student_id,
-        razorpay_order_id=order_id, amount=amount, source=payload.source,
+        razorpay_order_id=order_id, amount=amount, source=payload.source or "web",
         months=[month.model_dump(mode="json") for month in payload.months],
         late_fee_payment_amount=payload.late_fee_payment_amount,
     ))

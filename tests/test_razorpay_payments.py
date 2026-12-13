@@ -13,7 +13,7 @@ from models.fee_head import FeeHead
 from models.generation_settings import FeeGenerationSettings
 from models.student import Student
 from models.student_carry_forward import StudentCarryForward
-from models.student_fee import StudentFee, StudentFeeHead, StudentFeeReceipt
+from models.student_fee import StudentFee, StudentFeeHead, StudentFeeReceipt, StudentFeeRazorpayOrder
 from routers.razorpay_payments import RazorpayClient
 from utils.dates import payment_timezone
 
@@ -55,6 +55,19 @@ class RazorpayPaymentTests(unittest.TestCase):
                 'RAZORPAY_WEBHOOK_SECRET': 'webhook-secret'}
 
         with patch.dict('os.environ', keys), patch.object(RazorpayClient, 'request') as gateway:
+            gateway.return_value = {'id': 'order_web', 'currency': 'INR', 'amount': 12550}
+            web = self.client.post(f'{url}/orders', params=scope, json={
+                'student_id': student_id, 'months': payload['months'],
+            })
+            self.assertEqual(web.status_code, 201, web.text)
+            self.assertEqual(self.db.query(StudentFeeRazorpayOrder).one().source, 'web')
+            gateway.return_value = {'id': 'order_mobile', 'currency': 'INR', 'amount': 12550}
+            mobile = self.client.post(f'{url}/orders', params=scope, json={
+                'student_id': student_id, 'months': payload['months'], 'payment_source': 'App',
+            })
+            self.assertEqual(mobile.status_code, 201, mobile.text)
+            stored = self.db.query(StudentFeeRazorpayOrder).filter_by(razorpay_order_id='order_mobile').one()
+            self.assertEqual(stored.source, 'app')
             gateway.return_value = {'id': 'order_example', 'currency': 'INR', 'amount': 12550}
             order = self.client.post(f'{url}/orders', params=scope, json=payload)
             self.assertEqual(order.status_code, 201, order.text)
@@ -99,6 +112,9 @@ class RazorpayPaymentTests(unittest.TestCase):
         self.assertEqual(balance['late_fee_paid_amount'], '5.50')
 
         receipt = self.db.query(StudentFeeReceipt).one()
+        self.assertEqual(receipt.source, 'app')
+        monthly = self.client.get(f'{base}/receipts', params=scope | {'student_id': student_id})
+        self.assertEqual(monthly.json()['data'][0]['source'], 'app')
         receipt_date = receipt.payment_date.isoformat()
         payments = self.client.get(f'{base}/payment_list', params=scope | {
             'start_date': receipt_date, 'end_date': receipt_date, 'source': 'app',
@@ -106,6 +122,8 @@ class RazorpayPaymentTests(unittest.TestCase):
         self.assertEqual(payments.status_code, 200, payments.text)
         self.assertEqual(payments.json()['data'][0]['receipt_id'], receipt.id)
         self.assertEqual(payments.json()['data'][0]['source'], 'app')
+        history = self.client.get(f'{base}/payment_history', params=scope | {'student_id': student_id})
+        self.assertEqual(history.json()['data'][0]['source'], 'app')
         self.assertEqual(payments.json()['summary']['online']['amount'], '125.50')
 
     def test_payment_list_summarizes_all_matching_receipts_before_pagination(self):
@@ -133,6 +151,11 @@ class RazorpayPaymentTests(unittest.TestCase):
         result = response.json()
         self.assertEqual(result['total'], 2)
         self.assertEqual(result['summary']['total_amount'], '100.00')
+        self.assertNotIn('cheque_payment_list', result['summary'])
+        self.assertEqual(result['summary']['cheque']['amount'], '0.00')
+        combined = self.client.get(url, params=params | {'end_date': '2025-01-16', 'offset': 1}).json()
+        self.assertEqual(combined['summary']['cheque']['amount'], '90.00')
+        self.assertEqual(combined['data'][0]['receipt_number'], '2')
         self.assertEqual(result['summary']['cash'], {'amount': '75.00', 'percentage': '75.00'})
         self.assertEqual(result['summary']['online'], {'amount': '25.00', 'percentage': '25.00'})
         self.assertEqual(len(result['data']), 1)
@@ -140,6 +163,10 @@ class RazorpayPaymentTests(unittest.TestCase):
         self.assertEqual((row['receipt_number'], row['notes'], row['student_name'], row['class_name']),
                          ('2', 'Paid', 'Student', 'Test'))
 
+        history = self.client.get('/schools/student_fees/payment_history', params={
+            'school_id': 1, 'session_id': 1, 'student_id': student_id,
+        })
+        self.assertEqual([row['source'] for row in history.json()['data']], ['cashier', 'web', 'cashier'])
         cashier = self.client.get(url, params=params | {'source': 'cashier'}).json()
         self.assertEqual(cashier['total'], 1)
         self.assertEqual(cashier['data'][0]['receipt_number'], '1')

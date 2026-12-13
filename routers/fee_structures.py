@@ -13,11 +13,15 @@ from schemas.fee_structure import FeeStructureWrite, FeeStructureResult, FeeStru
 router = APIRouter(tags=["Configure Fees"])
 
 
-def fee_structure_school(school_id: int, session_id: int, db: Session = Depends(get_db_session),
+def fee_school(school_id: int, db: Session = Depends(get_db_session),
                   current_user: User = Depends(get_current_user)):
     query = db.query(School).filter(School.id == school_id)
     if query.first() is None:
         raise HTTPException(404, "School not found")
+    return db
+
+
+def fee_structure_school(school_id: int, session_id: int, db: Session = Depends(fee_school)):
     require_school_session(db, school_id, session_id)
     return db
 

@@ -1,20 +1,21 @@
-from calendar import monthrange
+from calendar import month_name, monthrange
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import and_, func, or_
+from sqlalchemy import and_, extract, func, or_
 from sqlalchemy.orm import Session
 
-from models.class_section import SchoolClass, Section
+from models.class_section import ClassSectionMapping, SchoolClass, Section
 from models.session import Session as SchoolSession
 from models.student import Student
 from models.student_fee import StudentFeeReceipt
+from models.student_fee_adjustment import StudentFeeAdjustment
 from routers.fee_assignments import fee_payment_months, late_fee_settings
-from routers.student_fee_receipts import PAYMENT_METHOD_GROUPS, payment_list_school
-from schemas.enums import StudentFeeStatus, StudentStatus
-from schemas.session_fee_report import SessionFeeReportResult, StudentSuggestionResult
+from routers.student_fee_receipts import PAYMENT_METHOD_GROUPS, payment_list_school, student_name_match
+from schemas.enums import FeeAdjustmentType, StudentFeeStatus, StudentStatus
+from schemas.session_fee_report import DiscountReportFilters, DiscountReportResult, SessionFeeReportResult, StudentSuggestionResult
 from utils.dates import payment_timezone
 from utils.fee_months import session_months
 
@@ -26,7 +27,7 @@ ZERO = Decimal("0.00")
 def collection_totals(db, school_id, session_id):
     receipt = StudentFeeReceipt
     groups = db.query(receipt.payment_mode, func.sum(receipt.payment_amount)).filter(
-        receipt.school_id == school_id, receipt.session_id == session_id,
+        receipt.school_id == school_id, receipt.session_id == session_id, receipt.status == "PAID",
     ).group_by(receipt.payment_mode)
 
     amounts = dict.fromkeys(("cash", "cheque", "online", "bank_deposit", "other"), ZERO)
@@ -58,22 +59,19 @@ def overdue_months(months, session, settings, today):
     return result
 
 
-def filter_students(query, class_id, section_id, student_type, search):
+def filter_students(query, class_id, section_id, student_type, search, admission_type="all"):
     if class_id is not None:
         query = query.filter(Student.class_id == class_id)
     if section_id is not None:
         query = query.filter(Student.section_id == section_id)
+    if admission_type != "all":
+        query = query.filter(func.lower(func.trim(Student.student_type)) == admission_type)
     if student_type != "all":
         status = StudentStatus.ACTIVE if student_type == "active" else StudentStatus.INACTIVE
         query = query.filter(Student.status == status)
     term = (search or "").strip()
     if term:
-        name_match = and_(*(or_(
-            Student.first_name.icontains(part, autoescape=True),
-            Student.middle_name.icontains(part, autoescape=True),
-            Student.last_name.icontains(part, autoescape=True),
-        ) for part in term.split()))
-        query = query.filter(or_(name_match, Student.admission_number.icontains(term, autoescape=True)))
+        query = query.filter(or_(student_name_match(term), Student.admission_number.icontains(term, autoescape=True)))
 
     return query
 
@@ -86,6 +84,7 @@ def session_students(db, school_id, session_id):
     )).filter(Student.school_id == school_id, Student.session_id == session_id)
 
 
+@router.get("/student_fees/discount_report/student_suggestions", response_model=StudentSuggestionResult)
 @router.get("/student_fees/session_report/student_suggestions", response_model=StudentSuggestionResult)
 def suggest_session_students(
     school_id: int,
@@ -94,11 +93,12 @@ def suggest_session_students(
     class_id: int | None = Query(None, gt=0),
     section_id: int | None = Query(None, gt=0),
     student_type: Literal["active", "all", "left"] = "active",
+    admission_type: Literal["all", "old", "new"] = "all",
     limit: int = Query(20, ge=1, le=50),
     db: Session = Depends(payment_list_school),
 ):
     """Suggest students by name or admission number. An empty search lists the first matches."""
-    query = filter_students(session_students(db, school_id, session_id), class_id, section_id, student_type, search)
+    query = filter_students(session_students(db, school_id, session_id), class_id, section_id, student_type, search, admission_type)
     rows = query.outerjoin(Section, and_(
         Section.id == Student.section_id,
         Section.school_id == Student.school_id,
@@ -208,4 +208,140 @@ def get_session_fee_report(
         "offset": offset,
         "limit": limit,
         "data": data,
+    }
+
+
+def discount_month_amounts(db, school_id, session_id, student_ids):
+    labels = {student_id: [] for student_id in student_ids}
+    if not labels:
+        return labels
+
+    discount = StudentFeeAdjustment
+    year = extract("year", discount.date)
+    month = extract("month", discount.date)
+    monthly = db.query(discount.student_id, month, func.sum(discount.amount)).filter(
+        discount.school_id == school_id, discount.session_id == session_id,
+        discount.type == FeeAdjustmentType.DISCOUNT, discount.student_id.in_(student_ids),
+    ).group_by(discount.student_id, year, month).order_by(year, month)
+    for student_id, number, amount in monthly:
+        display_amount = f"{amount:.2f}".removesuffix(".00")
+        labels[student_id].append(f"{month_name[int(number)]} ({display_amount})")
+    return {student_id: ", ".join(parts) for student_id, parts in labels.items()}
+
+
+@router.get("/student_fees/discount_report", response_model=DiscountReportResult)
+def discount_report(
+    school_id: int,
+    session_id: int,
+    p: Literal["filter"] | None = Query(None, description="Use filter to list rows even with all options selected"),
+    class_id: int | None = Query(None, gt=0),
+    section_id: int | None = Query(None, gt=0),
+    student_id: int | None = Query(None, gt=0),
+    student: str | None = Query(None, max_length=250, description="Student name or admission number"),
+    admission_type: Literal["all", "old", "new"] = "all",
+    student_type: Literal["active", "all", "left"] = "all",
+    search: str | None = Query(None, max_length=250, description="Name, admission number or class"),
+    offset: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    db: Session = Depends(payment_list_school),
+):
+    """Return totals by default. A filter or p=filter adds one row per student with monthly discount amounts."""
+    discount = StudentFeeAdjustment
+    term = (search or "").strip()
+    show_rows = (
+        p == "filter" or class_id is not None or section_id is not None or student_id is not None
+        or student_type != "all" or admission_type != "all" or term or (student or "").strip()
+    )
+    if not show_rows:
+        total, amount = db.query(func.count(discount.student_id.distinct()), func.sum(discount.amount)).filter(
+            discount.school_id == school_id, discount.session_id == session_id,
+            discount.type == FeeAdjustmentType.DISCOUNT,
+        ).one()
+        return {
+            "summary": {"total_discount_amount": amount or ZERO},
+            "total": total, "offset": offset, "limit": limit, "data": [],
+        }
+
+    query = filter_students(
+        session_students(db, school_id, session_id), class_id, section_id, student_type, student, admission_type,
+    )
+    query = query.join(discount, and_(
+        discount.student_id == Student.id,
+        discount.school_id == Student.school_id,
+        discount.session_id == Student.session_id,
+    )).filter(discount.type == FeeAdjustmentType.DISCOUNT)
+    if student_id is not None:
+        query = query.filter(Student.id == student_id)
+    if term:
+        query = query.filter(or_(
+            student_name_match(term),
+            Student.admission_number.icontains(term, autoescape=True),
+            SchoolClass.name.icontains(term, autoescape=True),
+        ))
+
+    total, amount = query.with_entities(func.count(discount.student_id.distinct()), func.sum(discount.amount)).one()
+    rows = query.outerjoin(Section, and_(
+        Section.id == Student.section_id,
+        Section.school_id == Student.school_id,
+        Section.session_id == Student.session_id,
+    )).with_entities(
+        func.sum(discount.amount).label("amount"),
+        Student.id.label("student_id"), Student.first_name, Student.middle_name, Student.last_name,
+        Student.admission_number, Student.class_id, Student.section_id,
+        SchoolClass.name.label("class_name"), Section.name.label("section_name"),
+    ).group_by(
+        Student.id, Student.first_name, Student.middle_name, Student.last_name,
+        Student.admission_number, Student.class_id, Student.section_id, SchoolClass.name, Section.name,
+    ).order_by(func.max(discount.date).desc(), Student.id).offset(offset).limit(limit).all()
+    months = discount_month_amounts(db, school_id, session_id, [row.student_id for row in rows])
+    return {
+        "summary": {"total_discount_amount": amount or ZERO},
+        "total": total, "offset": offset, "limit": limit,
+        "data": [{
+            "serial_number": number,
+            "student_id": row.student_id,
+            "student_name": student_name(row),
+            "admission_number": row.admission_number,
+            "class_id": row.class_id,
+            "class_name": row.class_name,
+            "section_id": row.section_id,
+            "section_name": row.section_name,
+            "months": months[row.student_id],
+            "discount_amount": row.amount,
+        } for number, row in enumerate(rows, offset + 1)],
+    }
+
+
+@router.get("/student_fees/discount_report/filters", response_model=DiscountReportFilters)
+def discount_report_filters(
+    school_id: int,
+    session_id: int,
+    class_id: int | None = Query(None, gt=0),
+    db: Session = Depends(payment_list_school),
+):
+    """Load filter choices. Send class_id to narrow the section dropdown."""
+    scope = {"school_id": school_id, "session_id": session_id}
+    classes = db.query(SchoolClass.id, SchoolClass.name).filter_by(**scope).order_by(
+        SchoolClass.class_order, SchoolClass.name, SchoolClass.id,
+    ).all()
+    sections = db.query(Section.id, Section.name).filter_by(**scope)
+    if class_id is not None:
+        if not any(item.id == class_id for item in classes):
+            raise HTTPException(404, "Class not found for this school session")
+        mapped = db.query(ClassSectionMapping.section_id).filter_by(**scope, class_id=class_id)
+        enrolled = db.query(Student.section_id).filter_by(**scope, class_id=class_id)
+        sections = sections.filter(or_(Section.id.in_(mapped), Section.id.in_(enrolled)))
+    return {
+        "classes": classes,
+        "sections": sections.order_by(Section.name, Section.id).all(),
+        "admission_types": [
+            {"value": "all", "label": "All types"},
+            {"value": "old", "label": "Old"},
+            {"value": "new", "label": "New"},
+        ],
+        "student_statuses": [
+            {"value": "active", "label": "Active"},
+            {"value": "all", "label": "All"},
+            {"value": "left", "label": "Left"},
+        ],
     }

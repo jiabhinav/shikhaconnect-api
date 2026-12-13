@@ -220,9 +220,13 @@ def add_student_fee_payment_columns(connection, existing):
     payment_fields = [("receipt_number", "VARCHAR(125)"), ("tag", "VARCHAR(50)"), ("payment_date", timestamp)]
     for table, fields in (
         ("student_fees", payment_fields),
-        ("student_fee_cheque_payments", payment_fields),
+        ("student_fee_cheque_payments", payment_fields + [("source", "VARCHAR(10)")]),
         ("student_fee_razorpay_orders", [("receipt_number", "VARCHAR(125)"), ("source", "VARCHAR(10)")]),
-        ("student_fee_receipts", [("payment_at", timestamp), ("payment_details", "JSON"), ("source", "VARCHAR(10)")]),
+        ("student_fee_receipts", [
+            ("payment_at", timestamp), ("payment_details", "JSON"), ("source", "VARCHAR(10)"),
+            ("status", "VARCHAR(10) NOT NULL DEFAULT 'PAID' CHECK (status IN ('PAID', 'PENDING', 'BOUNCED'))"),
+            ("cheque_payment_id", "INTEGER REFERENCES student_fee_cheque_payments(id) ON DELETE SET NULL"),
+        ]),
     ):
         if table not in existing:
             continue
@@ -230,6 +234,19 @@ def add_student_fee_payment_columns(connection, existing):
         for name, definition in fields:
             if name not in columns:
                 connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {if_not_exists}{name} {definition}")
+
+
+    if "student_fee_receipts" in existing:
+        inspector = inspect(connection)
+        if postgres and any(col["name"] == "receipt_number" and not col["nullable"]
+                            for col in inspector.get_columns("student_fee_receipts")):
+            connection.exec_driver_sql("ALTER TABLE student_fee_receipts ALTER COLUMN receipt_number DROP NOT NULL")
+        if not any(idx["name"] == "uq_student_fee_receipt_cheque"
+                   for idx in inspector.get_indexes("student_fee_receipts")):
+            connection.exec_driver_sql(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_student_fee_receipt_cheque "
+                "ON student_fee_receipts (cheque_payment_id)"
+            )
 
 
 def ensure_all_tables(connection):

@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 import logging
 from typing import Annotated
 
-from fastapi import APIRouter, Body, Depends, HTTPException
+from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from pydantic import Field, ValidationError
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -25,15 +25,16 @@ from models.student_promotion import StudentPromotion
 from models.student_carry_forward import CARRY_FORWARD_TAG, StudentCarryForward
 from models.student_fee_adjustment import StudentFeeAdjustment
 from models.student_fee import StudentFee, StudentFeeChequePayment, StudentFeeHead, StudentFeeReceipt, StudentFeeReceiptCounter
-from routers.fee_structures import fee_structure_school
+from dependencies.school_session import require_school_session
+from routers.fee_structures import fee_school, fee_structure_school
 from schemas.fee_assignment import (
     FeeAssignmentWrite, FeeAssignmentBatchWrite, FeeAssignmentResult, FeeAssignmentListResult,
     AssignedFeeStructureDetailsResult,
 )
 from schemas.student_fee import (
     FeePaymentAdjustmentStatus, FeePaymentFeeHeadStatus, FeePaymentHeadStatus, FeePaymentMonthStatus,
-    FeePaymentStatusListResult, calculate_student_fee_status,
-    ChequePaymentStatus, StudentFeeChequeListResult, StudentFeeChequeResult, StudentFeeChequeSettlement,
+    FeePaymentStatusListResult, calculate_student_fee_status, display_payment_timestamp,
+    ChequePaymentStatus, StudentFeeChequeListResult, StudentFeeChequeResponse, StudentFeeChequeResult, StudentFeeChequeSettlement,
     StudentFeeChequeStatusWrite,
     StudentFeeBulkResult, StudentFeeBulkWrite, StudentFeeListResult, StudentFeeMonthPayment,
     StudentFeePaymentResult, StudentFeeReceiptDetails, StudentFeeTableRecord, StudentFeeWrite,
@@ -46,8 +47,18 @@ router = APIRouter(tags=['Configure Fees'])
 logger = logging.getLogger(__name__)
 
 @router.post('/student_fees', response_model=StudentFeePaymentResult | StudentFeeChequeResult, status_code=201)
-def create_student_fee(school_id: int, session_id: int, payload: StudentFeeWrite,
-                       db: Session = Depends(fee_structure_school)):
+def create_student_fee(school_id: int, payload: StudentFeeWrite,
+                       db: Session = Depends(fee_school),
+                       session_id: int | None = Query(None, include_in_schema=False)):
+    """Record a payment in the student's academic session at the selected school."""
+    # Keep validating the session when supplied by older clients.
+    if session_id is None:
+        session_id = db.query(Student.session_id).filter_by(
+            id=payload.student_id, school_id=school_id,
+        ).scalar()
+        if session_id is None:
+            raise HTTPException(404, "Student not found for this school")
+    require_school_session(db, school_id, session_id)
     try:
         result = prepare_student_fee_payment(db, school_id, session_id, payload)
         db.commit()
@@ -140,6 +151,21 @@ def bulk_create_student_fees(
     return {'message': 'Bulk student fee payments saved successfully', 'total': len(results), 'data': results}
 
 
+def pending_cheque_receipt(cheque, submitted_at):
+    amount = StudentFeeChequeResponse.model_validate(cheque).payment_amount
+    return StudentFeeReceipt(
+        school_id=cheque.school_id, session_id=cheque.session_id, student_id=cheque.student_id,
+        cheque_payment_id=cheque.id, status="PENDING", receipt_number=cheque.receipt_number,
+        payment_date=display_payment_timestamp(submitted_at).date(), payment_at=submitted_at,
+        payment_amount=amount, payment_mode=PaymentMode.CHEQUE, source=cheque.source or "cashier",
+        collected_by=cheque.collected_by, tag=cheque.tag,
+        payment_details={
+            "description": cheque.description, "cheque_number": cheque.cheque_number,
+            "payment_data": cheque.months,
+        },
+    )
+
+
 def prepare_student_fee_payment(
     db, school_id, session_id, payload, *, imported_receipt=None, eligible_months=None, payment_date=None,
 ):
@@ -152,8 +178,10 @@ def prepare_student_fee_payment(
     if is_cheque:
         cheque = StudentFeeChequePayment(
             school_id=school_id, session_id=session_id, student_id=payload.student_id,
+            source=payload.resolved_payment_source,
             cheque_number=payload.cheque_number, description=payload.description,
-            collected_by=payload.collected_by, tag=payload.tag, receipt_number=imported_receipt,
+            collected_by=payload.collected_by, tag=payload.tag,
+            receipt_number=imported_receipt or next_fee_receipt_number(db, school_id, session_id),
             payment_date=payment_date,
             months=[entry.model_dump(mode="json") for entry in allocations],
             late_fee_payment_amount=payload.late_fee_payment_amount,
@@ -161,7 +189,9 @@ def prepare_student_fee_payment(
         db.add(cheque)
         db.flush()
         db.refresh(cheque)
-        return StudentFeeChequeResult(message='Cheque payment recorded as pending', data=cheque)
+        db.add(pending_cheque_receipt(cheque, posted_at))
+        return StudentFeeChequeResult(message='Cheque payment recorded as pending', data=cheque,
+                                      payment_source=cheque.source)
 
     db.flush()
     response_months = allocations if eligible_months is not None else payload.months
@@ -172,6 +202,8 @@ def prepare_student_fee_payment(
         db.refresh(item)
     return StudentFeePaymentResult(
         message='Student fee records created successfully', total=len(items), data=items,
+        payment_status="PAID" if receipt_number else None,
+        payment_source=payload.resolved_payment_source if receipt_number else None,
         balances=balances, receipt_number=receipt_number, payment_date=posted_at if receipt_number else None,
         fee_head_paid_amount=fee_head_paid,
         carry_forward_paid_amount=carry_forward_paid, penalty_paid_amount=penalty_paid,
@@ -197,7 +229,7 @@ def fee_payment_integrity_conflict(exc):
 
 def apply_student_fee_payment(
     db, school_id, session_id, payload, *, validate_only=False, gateway_mode=None,
-    imported_receipt=None, eligible_months=None, payment_date=None, source=None,
+    imported_receipt=None, eligible_months=None, payment_date=None, source=None, pending_receipt=None,
 ):
     payment_mode = gateway_mode or payload.payment_mode
     student = db.query(Student.id).filter_by(
@@ -371,9 +403,11 @@ def apply_student_fee_payment(
         if posted_at.tzinfo is None:
             posted_at = posted_at.replace(tzinfo=timezone.utc)
         receipt_months = [month for month in records if accepted_by_month[month] > 0]
+        receipt_source = source if gateway_mode else payload.resolved_payment_source
         for month in receipt_months:
             record = records[month]
             record.receipt_number = receipt_number
+            record.source = receipt_source
             record.payment_date = posted_at
             record.tag = payload.tag
         db.flush()
@@ -385,13 +419,22 @@ def apply_student_fee_payment(
             penalty_paid_amount=penalty_paid, late_fee_paid_amount=payload.total_late_fee_payment,
             payment_data=[StudentFeeTableRecord.model_validate(records[month]) for month in receipt_months],
         )
-        db.add(StudentFeeReceipt(
-            school_id=school_id, session_id=session_id, student_id=payload.student_id,
-            receipt_number=receipt_number, payment_date=posted_at.astimezone(payment_timezone()).date(),
-            payment_at=posted_at, payment_amount=collected_amount, payment_details=details.model_dump(mode="json"),
-            payment_mode=payment_mode, collected_by=payload.collected_by, tag=payload.tag,
-            source=source if gateway_mode else "cashier",
-        ))
+        receipt = pending_receipt
+        if receipt is None:
+            receipt = StudentFeeReceipt(
+                school_id=school_id, session_id=session_id, student_id=payload.student_id,
+                payment_mode=payment_mode, collected_by=payload.collected_by, tag=payload.tag,
+                source=receipt_source,
+            )
+            db.add(receipt)
+        elif receipt.status != "PENDING" or receipt.payment_amount != collected_amount:
+            raise HTTPException(409, "Cheque does not match its pending receipt")
+        receipt.status = "PAID"
+        receipt.receipt_number = receipt_number
+        receipt.payment_date = posted_at.astimezone(payment_timezone()).date()
+        receipt.payment_at = posted_at
+        receipt.payment_amount = collected_amount
+        receipt.payment_details = details.model_dump(mode="json")
     return list(records.values()), fee_head_paid, carry_forward_paid, penalty_paid, allocations, receipt_number
 
 
@@ -504,13 +547,21 @@ def resolve_student_fee_cheque(school_id: int, session_id: int, cheque_id: int,
     if cheque is None:
         raise HTTPException(404, 'Cheque payment not found')
     if cheque.status == payload.status:
-        return {'message': 'Cheque payment already resolved', 'data': cheque}
+        return {'message': 'Cheque payment already resolved', 'data': cheque, 'payment_source': cheque.source or 'cashier'}
     if cheque.status != 'PENDING':
         raise HTTPException(409, 'Only a pending cheque payment can change status')
 
     try:
+        receipt = db.query(StudentFeeReceipt).filter_by(
+            cheque_payment_id=cheque.id, school_id=school_id, session_id=session_id, student_id=cheque.student_id,
+        ).with_for_update().one_or_none()
+        if receipt is None:
+            # Cheques submitted before pending receipts were introduced.
+            receipt = pending_cheque_receipt(cheque, cheque.payment_date or cheque.created_at)
+            db.add(receipt)
         if payload.status == 'SUCCESS':
             payment = StudentFeeChequeSettlement(
+                payment_source=cheque.source,
                 student_id=cheque.student_id, months=cheque.months, payment_mode=PaymentMode.CHEQUE,
                 cheque_number=cheque.cheque_number, description=cheque.description, collected_by=cheque.collected_by,
                 tag=cheque.tag,
@@ -519,7 +570,13 @@ def resolve_student_fee_cheque(school_id: int, session_id: int, cheque_id: int,
             cheque.payment_date = cheque.payment_date or datetime.now(timezone.utc)
             *_, cheque.receipt_number = apply_student_fee_payment(
                 db, school_id, session_id, payment, imported_receipt=cheque.receipt_number, payment_date=cheque.payment_date,
+                pending_receipt=receipt,
             )
+        else:
+            if not cheque.receipt_number:
+                cheque.receipt_number = receipt.receipt_number or next_fee_receipt_number(db, school_id, session_id)
+            receipt.receipt_number = cheque.receipt_number
+            receipt.status = "BOUNCED"
         cheque.status = payload.status
         cheque.resolved_at = datetime.now(timezone.utc)
         db.commit()
@@ -533,7 +590,8 @@ def resolve_student_fee_cheque(school_id: int, session_id: int, cheque_id: int,
     except Exception:
         db.rollback()
         raise
-    return {'message': 'Cheque payment status updated successfully', 'data': cheque}
+    return {'message': 'Cheque payment status updated successfully', 'data': cheque,
+            'payment_source': cheque.source or 'cashier'}
 
 
 @router.get('/student_fees', response_model=StudentFeeListResult)
