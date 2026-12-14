@@ -1,6 +1,8 @@
 from decimal import Decimal
 
-from pydantic import BaseModel
+from typing import Literal
+
+from pydantic import BaseModel, Field, PositiveInt
 
 
 class SessionFeeReportSummary(BaseModel):
@@ -85,3 +87,85 @@ class DiscountReportFilters(BaseModel):
     sections: list[ReportDropdownOption]
     admission_types: list[ReportFilterChoice]
     student_statuses: list[ReportFilterChoice]
+
+
+class OutstandingReportRequest(BaseModel):
+    school_id: PositiveInt
+    session_id: PositiveInt
+    class_id: PositiveInt | None = None
+    section_id: PositiveInt | None = None
+    student_id: PositiveInt | None = None
+    student: str | None = Field(None, max_length=250)
+    admission_type: Literal["all", "old", "new"] = "all"
+    fee_head_id: PositiveInt | None = None
+    fee_head_ids: list[PositiveInt] | None = None
+    fee_status: Literal["all_due", "overdue", "minimum", "minimum_due", "minimum_due_amount"] | None = None
+    fee_month: str | None = None
+    minimum_due_amount: Decimal | None = Field(None, ge=0, max_digits=18, decimal_places=2)
+    student_type: Literal["active", "all", "left"] = "active"
+    search: str | None = Field(None, max_length=250)
+    offset: int = Field(0, ge=0)
+    limit: int = Field(50, ge=1, le=200)
+
+
+class OutstandingFeeHead(BaseModel):
+    fee_head_id: int | None
+    fee_head_name: str
+    due_amount: Decimal
+
+
+class OutstandingReportSummary(BaseModel):
+    fee_heads: list[OutstandingFeeHead]
+    total_dues_amount: Decimal
+
+
+class OutstandingReportRow(SessionFeeReportRow):
+    section_name: str | None
+    fee_heads: list[OutstandingFeeHead]
+    months: list[str]
+
+
+class OutstandingReportResult(BaseModel):
+    summary: OutstandingReportSummary
+    total: int
+    offset: int
+    limit: int
+    data: list[OutstandingReportRow]
+
+
+class DashboardAmounts(BaseModel):
+    invoice_amount: Decimal
+    collection_amount: Decimal = Field(description="Paid receipts by payment date")
+    applied_amount: Decimal = Field(description="Amount settled against this period's invoices")
+    due_amount: Decimal
+    collection_percentage: Decimal = Field(description="Applied amount as a percentage of invoice amount")
+    due_percentage: Decimal
+
+
+class DashboardMonth(DashboardAmounts):
+    fee_month: str
+
+
+class DashboardSummary(DashboardAmounts):
+    student_count: int
+
+
+class DashboardSection(DashboardSummary):
+    months: list[DashboardMonth]
+    section_id: int | None
+    section_name: str | None
+
+
+class DashboardClass(DashboardSummary):
+    months: list[DashboardMonth]
+    class_id: int | None
+    class_name: str | None
+    sections: list[DashboardSection]
+
+
+class FeeDashboardResult(BaseModel):
+    start_month: str
+    through_month: str | None
+    summary: DashboardSummary
+    months: list[DashboardMonth]
+    classes: list[DashboardClass]

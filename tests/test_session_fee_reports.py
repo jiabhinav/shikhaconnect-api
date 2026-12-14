@@ -196,3 +196,267 @@ class SessionFeeReportTests(unittest.TestCase):
                 "section_id": a.id, "admission_type": admission_type, "search": "4016",
             })
             self.assertEqual([item["student_id"] for item in result.json()["data"]], expected)
+
+    def test_outstanding_cumulative_month_and_minimum(self):
+        student = self.make_student(1, 1, "OUT-1")
+        for month, paid in (("2025-01", 40), ("2025-02", 0), ("2025-03", 0)):
+            self.db.add(StudentFee(
+                school_id=1, academic_session_id=1, student_id=student, fee_month=month,
+                total_amount=100, net_amount=100, paid_amount=paid, status="PARTIAL" if paid else "UNPAID",
+            ))
+        self.db.commit()
+        url = "/schools/student_fees/outstanding_report"
+        params = dict(school_id=1, session_id=1, fee_month="2025-02", fee_status="minimum_due")
+        self.assertEqual(self.client.get(url, params=params).status_code, 422)
+        params["minimum_due_amount"] = 160
+        response = self.client.get(url, params=params)
+        self.assertEqual(response.status_code, 200, response.text)
+        report = response.json()
+        self.assertEqual(report["total"], 1)
+        self.assertEqual(report["summary"]["total_dues_amount"], "160.00")
+        self.assertEqual(report["data"][0]["months"], ["2025-01", "2025-02"])
+        self.assertEqual(report["data"][0]["amount_payable"], "160.00")
+        self.assertEqual(self.client.get(url, params=params | {"fee_month": "2025-01"}).json()["total"], 0)
+        self.assertEqual(self.client.get(url, params=params | {"fee_month": "2026-01"}).status_code, 422)
+
+    def test_outstanding_by_head_across_calendar_years(self):
+        from models.fee_head import FeeHead
+        from models.session import Session
+        from models.student_fee import StudentFeeHead
+
+        student = self.make_student(1, 1, "OUT-2")
+        session = self.db.get(Session, 1)
+        session.start_date = date(2024, 4, 1)
+        session.end_date = date(2025, 3, 31)
+        heads = [FeeHead(school_id=1, session_id=1, student_type="all", fee_head_name=name)
+                 for name in ("Tuition", "Transport")]
+        self.db.add_all(heads)
+        self.db.flush()
+        for month in ("2024-04", "2024-12", "2025-01", "2025-02"):
+            self.db.add(StudentFee(
+                school_id=1, academic_session_id=1, student_id=student, fee_month=month,
+                total_amount=150, net_amount=150, paid_amount=0, status="UNPAID",
+                fee_heads=[StudentFeeHead(fee_head_id=head.id, amount=value, net_amount=value)
+                           for head, value in zip(heads, (100, 50))],
+            ))
+        self.db.commit()
+        url = "/schools/student_fees/outstanding_report"
+        params = dict(school_id=1, session_id=1, fee_head_id=heads[0].id)
+        result = self.client.get(url, params=params | {"fee_month": "2025-01"}).json()
+        self.assertEqual(result["data"][0]["months"], ["2024-04", "2024-12", "2025-01"])
+        self.assertEqual(result["summary"]["total_dues_amount"], "300.00")
+        result = self.client.get(url, params=params | {"offset": 1}).json()
+        self.assertEqual(result["data"], [])
+        self.assertEqual(result["summary"]["total_dues_amount"], "400.00")
+        self.assertEqual(result["summary"]["fee_heads"], [
+            {"fee_head_id": heads[0].id, "fee_head_name": "Tuition", "due_amount": "400.00"},
+        ])
+        result = self.client.get(url, params={"school_id": 1, "session_id": 1, "fee_month": "Dec"}).json()
+        self.assertEqual(result["data"][0]["fee_heads"], [
+            {"fee_head_id": heads[1].id, "fee_head_name": "Transport", "due_amount": "100.00"},
+            {"fee_head_id": heads[0].id, "fee_head_name": "Tuition", "due_amount": "200.00"},
+        ])
+        self.assertEqual(result["summary"]["fee_heads"], result["data"][0]["fee_heads"])
+        self.assertEqual(result["data"][0]["amount_payable"], "300.00")
+        for cutoff in ("Dec", "December", "dec", "2024-12"):
+            with self.subTest(cutoff=cutoff):
+                result = self.client.get(url, params=params | {"fee_month": cutoff}).json()
+                self.assertEqual(result["data"][0]["fee_month"], "2024-12")
+                self.assertEqual(result["data"][0]["months"], ["2024-04", "2024-12"])
+                self.assertEqual(result["summary"]["total_dues_amount"], "200.00")
+
+    def test_outstanding_minimum_due_december_form(self):
+        student = self.make_student(1, 1, "OUT-3")
+        for month in ("2025-04", "2025-12"):
+            self.db.add(StudentFee(
+                school_id=1, academic_session_id=1, student_id=student, fee_month=month,
+                total_amount=2500, net_amount=2500, paid_amount=0, status="UNPAID",
+            ))
+        self.db.commit()
+        url = "/schools/student_fees/outstanding_report"
+        params = dict(school_id=1, session_id=1, fee_month="Dec")
+        for status in ({"fee_status": "minimum_due"}, {"fee_status": "minimum_due_amount"}, {}):
+            with self.subTest(status=status):
+                response = self.client.get(url, params=params | status | {"minimum_due_amount": "5000"})
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()["data"][0]["amount_payable"], "5000.00")
+                above = self.client.get(url, params=params | status | {"minimum_due_amount": "5000.01"})
+                self.assertEqual(above.json()["total"], 0)
+
+    def test_outstanding_minimum_without_month(self):
+        student = self.make_student(1, 1, "OUT-4")
+        for month in ("2025-01", "2025-12"):
+            self.db.add(StudentFee(
+                school_id=1, academic_session_id=1, student_id=student, fee_month=month,
+                total_amount=250, net_amount=250, paid_amount=0, status="UNPAID",
+            ))
+        self.db.commit()
+        url = (
+            "/schools/student_fees/outstanding_report?school_id=1&session_id=1"
+            "&admission_type=all&fee_status=minimum&student_type=active&offset=0&limit=50"
+        )
+        response = self.client.get(url + "&minimum_due_amount=500")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["data"][0]["amount_payable"], "500.00")
+        self.assertEqual(self.client.get(url + "&minimum_due_amount=501").json()["total"], 0)
+        self.assertEqual(self.client.get(url).status_code, 422)
+
+    def test_outstanding_heads_include_unallocated_adjustments_and_carry_forward(self):
+        from datetime import datetime
+        from models.student_carry_forward import StudentCarryForward
+        from models.student_fee_adjustment import StudentFeeAdjustment
+
+        student = self.make_student(1, 1, "OUT-5")
+        scope = dict(school_id=1, session_id=1, student_id=student)
+        self.db.add(StudentFee(
+            school_id=1, academic_session_id=1, student_id=student, fee_month="2025-01",
+            total_amount=100, net_amount=100, paid_amount=0, status="UNPAID",
+        ))
+        carry = self.db.query(StudentCarryForward).filter_by(**scope).one()
+        carry.amount, carry.paid_amount = 50, 20
+        self.db.add(StudentFeeAdjustment(
+            **scope, type="Discount", frequency="One Time", amount=15,
+            date=date(2025, 1, 1), applied_at=datetime(2025, 1, 2), description="Monthly discount",
+        ))
+        self.db.commit()
+        report = self.client.get("/schools/student_fees/outstanding_report", params=scope).json()
+        row = report["data"][0]
+        self.assertEqual({h["fee_head_name"]: h["due_amount"] for h in row["fee_heads"]}, {
+            "Fee principal": "100.00", "Monthly discount": "-15.00", "Carry Forward": "30.00",
+        })
+        self.assertEqual(row["amount_payable"], "115.00")
+
+    def test_outstanding_multiple_heads_and_section(self):
+        from models.fee_head import FeeHead
+        from models.student_fee import StudentFeeHead
+
+        scope = dict(school_id=1, session_id=1)
+        student = self.make_student(1, 1, "OUT-6")
+        section = Section(**scope, name="B")
+        heads = [FeeHead(**scope, student_type="all", fee_head_name=name)
+                 for name in ("Tuition", "Transport", "Library")]
+        self.db.add_all([section, *heads])
+        self.db.flush()
+        self.db.get(Student, student).section_id = section.id
+        self.db.add(StudentFee(
+            school_id=1, academic_session_id=1, student_id=student, fee_month="2025-01",
+            total_amount=600, net_amount=600, paid_amount=0, status="UNPAID",
+            fee_heads=[StudentFeeHead(fee_head_id=h.id, amount=v, net_amount=v)
+                       for h, v in zip(heads, (300, 200, 100))],
+        ))
+        self.db.commit()
+        url = "/schools/student_fees/outstanding_report"
+        first, second = heads[0].id, heads[1].id
+        for selection in ({"fee_head_id": [first, second]}, {"fee_head_ids": f"{first},{second},{first}"}):
+            params = scope | selection | {"fee_status": "minimum", "minimum_due_amount": 500}
+            response = self.client.get(url, params=params)
+            self.assertEqual(response.status_code, 200, response.text)
+            report = response.json()
+            row = report["data"][0]
+            self.assertEqual((row["class_name"], row["section_name"]), ("Test", "B"))
+            self.assertEqual(row["amount_payable"], "500.00")
+            self.assertEqual({h["fee_head_id"] for h in row["fee_heads"]}, {first, second})
+            self.assertEqual(report["summary"]["fee_heads"], row["fee_heads"])
+            self.assertEqual(report["summary"]["total_dues_amount"], "500.00")
+            self.assertEqual(self.client.get(url, params=params | {"minimum_due_amount": 501}).json()["total"], 0)
+        self.assertEqual(self.client.get(url, params=scope | {"fee_head_ids": "1,0"}).status_code, 422)
+
+        payload = scope | {
+            "fee_head_ids": [first, second], "fee_status": "minimum", "minimum_due_amount": 500,
+            "fee_month": "Dec", "class_id": row["class_id"], "section_id": section.id,
+            "student_id": student, "admission_type": "all", "student_type": "active", "offset": 0, "limit": 50,
+        }
+        response = self.client.post(url, json=payload)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), report)
+        self.assertEqual(self.client.post(url, json=scope).json()["summary"]["total_dues_amount"], "600.00")
+        self.assertEqual(self.client.post(url, json=payload | {"fee_head_ids": [0]}).status_code, 422)
+        self.assertEqual(self.client.post(url, json=payload | {"session_id": 2}).status_code, 404)
+        self.user.role = UserRole.ADMIN
+        self.user.login_user_id = -1
+        self.assertEqual(self.client.post(url, json=payload).status_code, 403)
+
+    def test_dashboard_full_session_and_class_totals(self):
+        from models.session import Session
+
+        session = self.db.get(Session, 1)
+        session.start_date = date(2025, 4, 1)
+        session.end_date = date(2026, 3, 31)
+        first = self.make_student(1, 1, "D-1")
+        second = self.make_student(1, 1, "D-2")
+        section = Section(school_id=1, session_id=1, name="B")
+        self.db.add(section)
+        self.db.flush()
+        self.db.get(Student, first).section_id = section.id
+        for student, month, amount, paid in (
+            (first, "2025-04", 100, 40), (second, "2026-01", 300, 300),
+            (first, "2026-02", 500, 0),
+        ):
+            self.db.add(StudentFee(
+                school_id=1, academic_session_id=1, student_id=student, fee_month=month,
+                total_amount=amount, net_amount=amount, paid_amount=paid,
+                status="PAID" if paid == amount else "PARTIAL" if paid else "UNPAID",
+            ))
+        for student, day, mode, status, amount in (
+            (first, date(2025, 5, 1), "Cash", "PAID", 40),
+            (second, date(2026, 1, 10), "Cheque", "PAID", 300),
+            (first, date(2025, 5, 2), "Cheque", "PENDING", 70),
+            (first, date(2025, 5, 3), "Cheque", "BOUNCED", 80),
+            (first, date(2026, 3, 31), "Cash", "PAID", 90),
+        ):
+            self.db.add(StudentFeeReceipt(
+                school_id=1, session_id=1, student_id=student, payment_date=day,
+                payment_mode=mode, status=status, payment_amount=amount,
+            ))
+        self.db.commit()
+
+        def dashboard(endpoint):
+            response = self.client.get(f"/schools/student_fees/{endpoint}", params={"school_id": 1, "session_id": 1})
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()
+
+        data = dashboard("dashboard")
+        self.assertEqual(dashboard("overview"), data)
+        self.assertEqual(data["summary"], {
+            "student_count": 2, "invoice_amount": "900.00", "collection_amount": "430.00",
+            "applied_amount": "340.00", "due_amount": "560.00", "collection_percentage": "37.78", "due_percentage": "62.22",
+        })
+        self.assertEqual(len(data["months"]), 12)
+        self.assertEqual(data["months"][0]["due_percentage"], "60.00")
+        self.assertEqual(data["months"][1]["due_percentage"], "0.00")
+        self.assertEqual(data["through_month"], "2026-03")
+        self.assertEqual(data["months"][-1]["fee_month"], "2026-03")
+        self.assertEqual(data["months"][-2]["due_amount"], "500.00")
+        self.assertEqual(data["months"][-2]["collection_amount"], "0.00")
+        self.assertEqual(data["classes"][0]["class_name"], "Test")
+        self.assertEqual(data["classes"][0]["collection_amount"], "430.00")
+        self.assertEqual({s["section_name"]: s["due_amount"] for s in data["classes"][0]["sections"]},
+                         {"B": "560.00", None: "0.00"})
+        self.assertEqual(data["months"][-1]["collection_amount"], "90.00")
+        school_class = data["classes"][0]
+        self.assertEqual(school_class["months"], data["months"])
+        sections = {s["section_name"]: s["months"] for s in school_class["sections"]}
+        self.assertEqual(sections["B"][0]["collection_percentage"], "40.00")
+        self.assertEqual(sections["B"][0]["applied_amount"], "40.00")
+        self.assertEqual(sections["B"][0]["collection_amount"], "0.00")
+        self.assertEqual(sections["B"][1]["collection_percentage"], "0.00")
+        self.assertEqual(sections["B"][1]["collection_amount"], "40.00")
+        self.assertEqual(sections["B"][-1]["collection_amount"], "90.00")
+        self.assertEqual(sections["B"][-1]["invoice_amount"], "0.00")
+        self.assertEqual(sections[None][9]["collection_amount"], "300.00")
+        from decimal import Decimal
+        for index, month in enumerate(school_class["months"]):
+            for rows in sections.values():
+                self.assertEqual(rows[index]["fee_month"], month["fee_month"])
+            for field in ("invoice_amount", "collection_amount", "due_amount"):
+                self.assertEqual(sum(Decimal(rows[index][field]) for rows in sections.values()), Decimal(month[field]))
+
+    def test_dashboard_receipts_exceed_monthly_invoices(self):
+        from decimal import Decimal
+        from routers.session_fee_reports import DashboardTotals
+
+        result = DashboardTotals(Decimal("5200"), Decimal("17015"), Decimal("2600")).amounts()
+        self.assertEqual(result["collection_amount"], 17015)
+        self.assertEqual(result["applied_amount"], 2600)
+        self.assertEqual(result["collection_percentage"], 50)
+        self.assertEqual(result["due_percentage"], 50)

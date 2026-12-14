@@ -374,12 +374,17 @@ def list_student_fee_payments(
 
     payments = query.outerjoin(SchoolClass, and_(
         SchoolClass.id == Student.class_id, SchoolClass.school_id == Student.school_id,
+        SchoolClass.session_id == receipt.session_id,
+    )).outerjoin(Section, and_(
+        Section.id == Student.section_id, Section.school_id == Student.school_id,
+        Section.session_id == receipt.session_id,
     )).with_entities(
         receipt.id, receipt.receipt_number, receipt.status, receipt.payment_date, receipt.student_id,
         receipt.payment_mode, receipt.payment_amount, receipt.collected_by,
         receipt.payment_details["description"].as_string().label("notes"),
         Student.admission_number, Student.first_name, Student.middle_name, Student.last_name,
-        Student.father_name, SchoolClass.name.label("class_name"), payment_source.label("source"),
+        Student.father_name, SchoolClass.name.label("class_name"), Section.name.label("section_name"),
+        payment_source.label("source"),
     ).order_by(
         receipt.payment_date.desc(), receipt.payment_at.desc().nulls_last(), receipt.id.desc(),
     )
@@ -405,6 +410,7 @@ def payment_list_row(row):
         "student_name": " ".join(filter(None, (row.first_name, row.middle_name, row.last_name))),
         "father_name": row.father_name,
         "class_name": row.class_name,
+        "section_name": row.section_name,
         "payment_method": row.payment_mode,
         "amount": row.payment_amount,
         "collected_by": row.collected_by,

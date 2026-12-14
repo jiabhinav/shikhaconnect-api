@@ -596,6 +596,7 @@ class PaymentListRow(BaseModel):
     student_name: str
     father_name: str
     class_name: str | None
+    section_name: str | None
     payment_method: str | None
     amount: Decimal
     collected_by: str | None

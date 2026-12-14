@@ -213,6 +213,15 @@ class RazorpayPaymentTests(unittest.TestCase):
                 self.assertEqual(result['total'], len(student_ids))
                 self.assertEqual({row['student_id'] for row in result['data']}, student_ids)
                 self.assertEqual(result['summary']['total_amount'], amount)
+                for row in result['data']:
+                    self.assertEqual(row['class_name'], 'Second' if row['student_id'] == third_id else 'Test')
+                    self.assertEqual(row['section_name'], 'B' if row['student_id'] == second_id else 'A')
+
+        second.section_id = None
+        self.db.commit()
+        result = self.client.get(url, params=params).json()
+        self.assertEqual(result['total'], 3)
+        self.assertIsNone(next(row['section_name'] for row in result['data'] if row['student_id'] == second_id))
 
     def test_payment_list_defaults_to_today_without_dates(self):
         student_id = self.make_student(1, 1, '001')

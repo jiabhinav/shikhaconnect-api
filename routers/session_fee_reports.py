@@ -1,4 +1,6 @@
-from calendar import month_name, monthrange
+from calendar import month_abbr, month_name, monthrange
+from collections import defaultdict
+from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Literal
@@ -7,15 +9,19 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import and_, extract, func, or_
 from sqlalchemy.orm import Session
 
+from dependencies.auth import get_current_user
+from dependencies.db import get_db_session
+from models.user import User
+from routers.fee_structures import fee_school, fee_structure_school
 from models.class_section import ClassSectionMapping, SchoolClass, Section
 from models.session import Session as SchoolSession
 from models.student import Student
 from models.student_fee import StudentFeeReceipt
 from models.student_fee_adjustment import StudentFeeAdjustment
 from routers.fee_assignments import fee_payment_months, late_fee_settings
-from routers.student_fee_receipts import PAYMENT_METHOD_GROUPS, payment_list_school, student_name_match
+from routers.student_fee_receipts import PAYMENT_METHOD_GROUPS, payment_list_school, require_payment_access, student_name_match
 from schemas.enums import FeeAdjustmentType, StudentFeeStatus, StudentStatus
-from schemas.session_fee_report import DiscountReportFilters, DiscountReportResult, SessionFeeReportResult, StudentSuggestionResult
+from schemas.session_fee_report import DiscountReportFilters, DiscountReportResult, FeeDashboardResult, OutstandingReportRequest, OutstandingReportResult, SessionFeeReportResult, StudentSuggestionResult
 from utils.dates import payment_timezone
 from utils.fee_months import session_months
 
@@ -84,6 +90,7 @@ def session_students(db, school_id, session_id):
     )).filter(Student.school_id == school_id, Student.session_id == session_id)
 
 
+@router.get("/student_fees/outstanding_report/student_suggestions", response_model=StudentSuggestionResult)
 @router.get("/student_fees/discount_report/student_suggestions", response_model=StudentSuggestionResult)
 @router.get("/student_fees/session_report/student_suggestions", response_model=StudentSuggestionResult)
 def suggest_session_students(
@@ -122,6 +129,189 @@ def student_name(row):
     return " ".join(filter(None, (row.first_name, row.middle_name, row.last_name)))
 
 
+def report_students(db, school_id, session_id, class_id, section_id, student_type, student, student_id, admission_type="all"):
+    query = filter_students(session_students(db, school_id, session_id), class_id, section_id, student_type, student, admission_type)
+    if student_id is not None:
+        query = query.filter(Student.id == student_id)
+    query = query.with_entities(
+        Student.id, Student.class_id, Student.section_id, Student.admission_number,
+        Student.first_name, Student.middle_name, Student.last_name, Student.mobile_number,
+        SchoolClass.name.label("class_name"),
+    )
+    return query.order_by(
+        SchoolClass.class_order.asc().nulls_last(), func.lower(SchoolClass.name), Student.class_id,
+        Student.section_id, func.lower(Student.first_name), func.lower(Student.last_name), Student.id,
+    )
+
+
+def outstanding_lines(balance):
+    """Yield each outstanding charge once, keeping unallocated credits separate."""
+    head_ids = set()
+    for head in balance.fee_heads:
+        head_ids.add(head.fee_head_id)
+        yield head.fee_head_id, head.fee_head_name, head.due_amount
+    for line in balance.fee_adjustment:
+        if line.tag == "penalty":
+            # Penalties on an existing head are already included in its due amount.
+            if line.fee_head_id is None or line.fee_head_id not in head_ids:
+                yield line.fee_head_id, line.fee_head_name, line.due_amount
+        elif line.tag == "discount" and line.fee_head_id is None:
+            yield None, "Monthly discount", -line.effective_discount_amount
+    if balance.carry_forward:
+        yield None, balance.carry_forward.fee_head_name, balance.carry_forward.due_amount
+
+
+def outstanding_head_rows(totals):
+    return [
+        {"fee_head_id": head_id, "fee_head_name": name, "due_amount": due}
+        for (head_id, name), due in totals.items() if due
+    ]
+
+
+@router.get("/student_fees/outstanding_report", response_model=OutstandingReportResult)
+def get_outstanding_report(
+    school_id: int,
+    session_id: int,
+    class_id: int | None = Query(None, gt=0),
+    section_id: int | None = Query(None, gt=0),
+    student_id: int | None = Query(None, gt=0),
+    student: str | None = Query(None, max_length=250, description="Student name or admission number"),
+    admission_type: Literal["all", "old", "new"] = "all",
+    fee_head_id: list[str] | None = Query(None, description="Repeat or comma-separate positive fee head IDs"),
+    fee_head_ids: list[str] | None = Query(None, description="Alias for fee_head_id"),
+    fee_status: Literal["all_due", "overdue", "minimum", "minimum_due", "minimum_due_amount"] | None = None,
+    fee_month: str | None = Query(None, description="Inclusive cutoff, e.g. Dec, December or 2026-12"),
+    minimum_due_amount: Decimal | None = Query(None, ge=0, max_digits=18, decimal_places=2),
+    student_type: Literal["active", "all", "left"] = "active",
+    search: str | None = Query(None, max_length=250, description="Search report rows by name, admission number, mobile or class"),
+    offset: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    db: Session = Depends(payment_list_school),
+):
+    """Sum current dues from session start through fee_month (default session end).
+    Minimum due includes students whose cumulative balance equals or exceeds the amount.
+    Supplying only minimum_due_amount selects minimum due automatically. The months list includes only unpaid or partially paid months.
+    With fee heads selected, only their combined charges and adjustments count toward the minimum."""
+    selected_heads = set()
+    for group in (fee_head_id or []) + (fee_head_ids or []):
+        for token in group.split(","):
+            token = token.strip()
+            if not token.isdecimal() or len(token) > 19 or int(token) <= 0:
+                raise HTTPException(422, "Fee head IDs must be positive integers")
+            selected_heads.add(int(token))
+
+    return build_outstanding_report(
+        db, school_id=school_id, session_id=session_id, class_id=class_id, section_id=section_id,
+        student_id=student_id, student=student, admission_type=admission_type, selected_heads=selected_heads,
+        fee_status=fee_status, fee_month=fee_month, minimum_due_amount=minimum_due_amount,
+        student_type=student_type, search=search, offset=offset, limit=limit,
+    )
+
+
+@router.post("/student_fees/outstanding_report", response_model=OutstandingReportResult)
+def post_outstanding_report(
+    payload: OutstandingReportRequest,
+    db: Session = Depends(get_db_session),
+    user: User = Depends(get_current_user),
+):
+    """Run the outstanding report using JSON filters. Omit fee_head_ids or send [] for all heads."""
+    fee_school(payload.school_id, db, user)
+    fee_structure_school(payload.school_id, payload.session_id, db)
+    require_payment_access(payload.school_id, db, user)
+    selected_heads = set(payload.fee_head_ids or [])
+    if payload.fee_head_id is not None:
+        selected_heads.add(payload.fee_head_id)
+    return build_outstanding_report(
+        db, selected_heads=selected_heads, **payload.model_dump(exclude={"fee_head_id", "fee_head_ids"}),
+    )
+
+
+def build_outstanding_report(
+    db, *, school_id, session_id, class_id, section_id, student_id, student, admission_type,
+    selected_heads, fee_status, fee_month, minimum_due_amount, student_type, search, offset, limit,
+):
+    if fee_status is None:
+        fee_status = "minimum_due" if minimum_due_amount is not None else "all_due"
+    elif fee_status in ("minimum", "minimum_due_amount"):
+        fee_status = "minimum_due"
+    if fee_status == "minimum_due" and minimum_due_amount is None:
+        raise HTTPException(422, "minimum_due_amount is required for the minimum_due filter")
+
+    scope = {"school_id": school_id, "session_id": session_id}
+    session = db.query(SchoolSession).filter_by(id=session_id, school_id=school_id).one()
+    months = list(session_months(session.start_date, session.end_date))
+    if fee_month is not None:
+        selected = fee_month.strip().casefold()
+        matches = []
+        for index, key in enumerate(months):
+            number = int(key[-2:])
+            if selected in (key, month_abbr[number].casefold(), month_name[number].casefold()):
+                matches.append(index)
+        if not matches:
+            raise HTTPException(422, "fee_month is not part of this academic session")
+        if len(matches) > 1:
+            raise HTTPException(422, "This month occurs twice in the session. Use YYYY-MM.")
+        months = months[:matches[0] + 1]
+    cutoff = months[-1]
+    if fee_status == "overdue":
+        settings = late_fee_settings(db, scope)
+        overdue = overdue_months(months, session, settings, datetime.now(payment_timezone()).date())
+        months = [month for month in months if month in overdue]
+
+    query = report_students(db, school_id, session_id, class_id, section_id, student_type, student, student_id, admission_type)
+    query = query.outerjoin(Section, and_(
+        Section.id == Student.section_id,
+        Section.school_id == Student.school_id,
+        Section.session_id == Student.session_id,
+    )).add_columns(Section.name.label("section_name"))
+    search_term = (search or "").strip().casefold()
+    report_heads = defaultdict(Decimal)
+    total_due = ZERO
+    total = 0
+    data = []
+    for row in query.all() if months else ():
+        name = student_name(row)
+        matches_search = not search_term or any(
+            search_term in value.casefold()
+            for value in (name, row.admission_number, row.mobile_number, row.class_name) if value
+        )
+        if not matches_search:
+            continue
+        balances = fee_payment_months(db, **scope, student_id=row.id, months=months, match_student_assignment=True)
+        due_months = []
+        amount = ZERO
+        student_heads = defaultdict(Decimal)
+        for balance in balances:
+            if not selected_heads and balance.due_amount <= ZERO:
+                continue
+            due = ZERO
+            for head_id, head_name, value in outstanding_lines(balance):
+                if selected_heads and head_id not in selected_heads:
+                    continue
+                student_heads[head_id, head_name] += value
+                due += value
+            if due > ZERO:
+                due_months.append(balance.fee_month)
+                amount += due
+        if not due_months or (fee_status == "minimum_due" and amount < minimum_due_amount):
+            continue
+        for key, value in student_heads.items():
+            report_heads[key] += value
+        total_due += amount
+        if offset <= total < offset + limit:
+            data.append({
+                **row._mapping, "student_id": row.id, "student_name": name,
+                "fee_heads": outstanding_head_rows(student_heads),
+                "amount_payable": amount, "fee_month": cutoff, "months": due_months,
+            })
+        total += 1
+
+    return {
+        "summary": {"total_dues_amount": total_due, "fee_heads": outstanding_head_rows(report_heads)},
+        "total": total, "offset": offset, "limit": limit, "data": data,
+    }
+
+
 @router.get("/student_fees/session_report", response_model=SessionFeeReportResult)
 def get_session_fee_report(
     school_id: int,
@@ -155,19 +345,7 @@ def get_session_fee_report(
         overdue = overdue_months(months, session, settings, datetime.now(payment_timezone()).date())
         months = [month for month in months if month in overdue]
 
-    query = filter_students(session_students(db, school_id, session_id), class_id, section_id, student_type, student)
-    if student_id is not None:
-        query = query.filter(Student.id == student_id)
-    query = query.with_entities(
-        Student.id, Student.class_id, Student.section_id, Student.admission_number,
-        Student.first_name, Student.middle_name, Student.last_name, Student.mobile_number,
-        SchoolClass.name.label("class_name"),
-    )
-    query = query.order_by(
-        SchoolClass.class_order.asc().nulls_last(), func.lower(SchoolClass.name), Student.class_id,
-        Student.section_id, func.lower(Student.first_name), func.lower(Student.last_name), Student.id,
-    )
-
+    query = report_students(db, school_id, session_id, class_id, section_id, student_type, student, student_id)
     search_term = (search or "").strip().casefold()
     total_due = ZERO
     total = 0
@@ -343,5 +521,125 @@ def discount_report_filters(
             {"value": "active", "label": "Active"},
             {"value": "all", "label": "All"},
             {"value": "left", "label": "Left"},
+        ],
+    }
+
+
+@dataclass
+class DashboardTotals:
+    invoice: Decimal = ZERO
+    collected: Decimal = ZERO
+    due: Decimal = ZERO
+
+    def add(self, balance):
+        self.invoice += balance.payable_amount
+        self.due += balance.due_amount
+
+    def amounts(self):
+        # Receipt dates can differ from the invoice months covered by a payment.
+        applied = self.invoice - self.due
+        collected_pct = (applied * 100 / self.invoice).quantize(Decimal("0.01")) if self.invoice else ZERO
+        return {
+            "invoice_amount": self.invoice,
+            "collection_amount": self.collected,
+            "applied_amount": applied,
+            "due_amount": self.due,
+            "collection_percentage": collected_pct,
+            "due_percentage": Decimal("100.00") - collected_pct if self.invoice else ZERO,
+        }
+
+
+class DashboardGroup:
+    def __init__(self, months):
+        self.student_count = 0
+        self.total = DashboardTotals()
+        self.monthly = {month: DashboardTotals() for month in months}
+
+    def add(self, balance):
+        self.total.add(balance)
+        self.monthly[balance.fee_month].add(balance)
+
+    def summary(self):
+        return {"student_count": self.student_count, **self.total.amounts()}
+
+    def month_rows(self):
+        return [{"fee_month": month, **values.amounts()} for month, values in self.monthly.items()]
+
+
+def paid_receipts_by_month(db, school_id, session_id, start, end):
+    receipt = StudentFeeReceipt
+    year = extract("year", receipt.payment_date)
+    month = extract("month", receipt.payment_date)
+    rows = db.query(receipt.student_id, year, month, func.sum(receipt.payment_amount)).filter(
+        receipt.school_id == school_id, receipt.session_id == session_id,
+        receipt.status == "PAID", receipt.payment_date.between(start, end),
+    ).group_by(receipt.student_id, year, month)
+    totals = defaultdict(dict)
+    for student_id, y, m, amount in rows:
+        totals[student_id][f"{int(y):04d}-{int(m):02d}"] = amount
+    return totals
+
+
+@router.get("/student_fees/overview", response_model=FeeDashboardResult, summary="Fee management overview")
+@router.get("/student_fees/dashboard", response_model=FeeDashboardResult)
+def fee_dashboard(
+    school_id: int,
+    session_id: int,
+    student_type: Literal["active", "all", "left"] = "active",
+    db: Session = Depends(payment_list_school),
+):
+    """Show totals and monthly fees for the full academic session.
+
+    School, class and section monthly breakdowns cover the entire session, including future fees.
+    Collections use PAID receipts by payment date within the session, including cheques only after clearance.
+    Applied amount is the portion of invoices settled for the fee period.
+    Percentages show the applied and outstanding shares of invoices, both zero without invoices.
+    """
+    session = db.query(SchoolSession).filter_by(id=session_id, school_id=school_id).one()
+    months = list(session_months(session.start_date, session.end_date))
+    receipts = paid_receipts_by_month(db, school_id, session_id, session.start_date, session.end_date)
+    summary = DashboardGroup(months)
+    classes = defaultdict(lambda: DashboardGroup(months))
+    sections = defaultdict(lambda: defaultdict(lambda: DashboardGroup(months)))
+    students = filter_students(
+        session_students(db, school_id, session_id), None, None, student_type, None,
+    ).outerjoin(Section, and_(
+        Section.id == Student.section_id, Section.school_id == Student.school_id,
+        Section.session_id == Student.session_id,
+    )).with_entities(
+        Student.id, Student.class_id, Student.section_id,
+        SchoolClass.name.label("class_name"), Section.name.label("section_name"),
+    ).order_by(SchoolClass.class_order.asc().nulls_last(), SchoolClass.name, Student.class_id, Section.name, Student.section_id)
+
+    for student in students:
+        class_key = (student.class_id, student.class_name)
+        section_key = (student.section_id, student.section_name)
+        groups = (summary, classes[class_key], sections[class_key][section_key])
+        for group in groups:
+            group.student_count += 1
+            for month, amount in receipts.get(student.id, {}).items():
+                group.total.collected += amount
+                group.monthly[month].collected += amount
+        for balance in fee_payment_months(
+            db, school_id, session_id, student.id, months=months, match_student_assignment=True,
+        ):
+            for group in groups:
+                group.add(balance)
+
+    return {
+        "start_month": session.start_date.strftime("%Y-%m"),
+        "through_month": months[-1],
+        "summary": summary.summary(),
+        "months": summary.month_rows(),
+        "classes": [
+            {
+                "class_id": key[0], "class_name": key[1], **values.summary(),
+                "months": values.month_rows(),
+                "sections": [
+                    {"section_id": sid, "section_name": name, **totals.summary(), "months": totals.month_rows()}
+                    for (sid, name), totals in sections[key].items()
+                ],
+            }
+            for key, values in classes.items()
         ],
     }
