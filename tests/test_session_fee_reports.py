@@ -394,7 +394,8 @@ class SessionFeeReportTests(unittest.TestCase):
         ):
             self.db.add(StudentFee(
                 school_id=1, academic_session_id=1, student_id=student, fee_month=month,
-                total_amount=amount, net_amount=amount, paid_amount=paid,
+                total_amount=amount, net_amount=amount, paid_amount=paid + (10 if paid == 40 else 0),
+                late_fee_amount=10 if paid == 40 else 0,
                 status="PAID" if paid == amount else "PARTIAL" if paid else "UNPAID",
             ))
         for student, day, mode, status, amount in (
@@ -406,7 +407,8 @@ class SessionFeeReportTests(unittest.TestCase):
         ):
             self.db.add(StudentFeeReceipt(
                 school_id=1, session_id=1, student_id=student, payment_date=day,
-                payment_mode=mode, status=status, payment_amount=amount,
+                payment_mode=mode, status=status, payment_amount=amount + (10 if amount == 40 else 0),
+                payment_details={"late_fee_paid_amount": "10.00"} if amount == 40 else None,
             ))
         self.db.commit()
 
@@ -415,12 +417,85 @@ class SessionFeeReportTests(unittest.TestCase):
             self.assertEqual(response.status_code, 200, response.text)
             return response.json()
 
-        data = dashboard("dashboard")
-        self.assertEqual(dashboard("overview"), data)
+        from unittest.mock import patch
+        with patch("routers.session_fee_reports.datetime") as clock:
+            clock.now.return_value.date.return_value = date(2025, 3, 31)
+            future = dashboard("dashboard")
+            self.assertEqual(future["summary"]["due_through_current_month"], "0.00")
+            self.assertEqual(future["summary"]["upcoming_due_amount"], "560.00")
+            self.assertEqual(future["summary"]["due_amount"], "0.00")
+            self.assertEqual(future["months"], future["upcoming_months"])
+            self.assertEqual(future["through_month"], "2026-03")
+            self.assertEqual(len(future["upcoming_months"]), 12)
+            clock.now.return_value.date.return_value = date(2025, 4, 1)
+            self.assertEqual(dashboard("dashboard")["summary"]["due_through_current_month"], "0.00")
+            from models.generation_settings import FeeGenerationSettings
+            self.db.add(FeeGenerationSettings(
+                school_id=1, session_id=1, generation_day=7, payment_due_day=10, late_fee_enabled=False,
+            ))
+            self.db.commit()
+            clock.now.return_value.date.return_value = date(2025, 4, 10)
+            deadline = dashboard("dashboard")
+            self.assertEqual(deadline["summary"]["due_through_current_month"], "0.00")
+            self.assertEqual(deadline["summary"]["due_amount"], "60.00")
+            self.assertEqual(deadline["summary"]["upcoming_due_amount"], "560.00")
+            self.assertEqual(deadline["upcoming_months"][0]["fee_month"], "2025-04")
+            clock.now.return_value.date.return_value = date(2025, 4, 11)
+            current = dashboard("dashboard")
+            group = current["classes"][0]
+            section_b = next(row for row in group["sections"] if row["section_name"] == "B")
+            for totals in (current["summary"], group, section_b):
+                self.assertEqual(totals["upcoming_due_amount"], "500.00")
+                self.assertEqual(totals["due_through_current_month"], "60.00")
+            self.assertEqual(current["summary"]["due_amount"], "60.00")
+            self.assertEqual(group["due_amount"], "560.00")
+            self.assertEqual(section_b["due_amount"], "560.00")
+            self.assertEqual(section_b["collection_amount"], "40.00")
+            self.assertEqual(group["collection_amount"], "340.00")
+            self.assertEqual(current["summary"]["invoice_amount"], "900.00")
+            self.assertEqual(current["through_month"], "2026-03")
+            for row in (current, group, section_b):
+                self.assertEqual(len(row["months"]), 12)
+                self.assertEqual(row["months"][1:], row["upcoming_months"])
+            clock.now.return_value.date.return_value = date(2025, 5, 5)
+            may = dashboard("dashboard")
+            self.assertEqual(may["through_month"], "2026-03")
+            self.assertEqual(may["summary"]["collection_amount"], "340.00")
+            self.assertEqual(may["upcoming_months"][0]["collection_amount"], "0.00")
+            clock.now.return_value.date.return_value = date(2025, 12, 18)
+            december = dashboard("dashboard")
+            self.assertEqual([(m["fee_month"], m["due_amount"]) for m in december["upcoming_months"]],
+                             [("2026-01", "0.00"), ("2026-02", "500.00"), ("2026-03", "0.00")])
+            self.assertEqual(december["summary"]["upcoming_due_amount"], "500.00")
+            self.assertEqual(december["summary"]["due_through_current_month"], "60.00")
+            self.assertEqual(december["summary"]["due_amount"], "60.00")
+            self.assertEqual(december["months"][-1]["fee_month"], "2026-03")
+            clock.now.return_value.date.return_value = date(2026, 1, 15)
+            january = dashboard("dashboard")
+            self.assertEqual(january["through_month"], "2026-03")
+            january_class = january["classes"][0]
+            january_section = next(s for s in january_class["sections"] if s["section_name"] == "B")
+            for row in (january, january_class, january_section):
+                self.assertEqual([(m["fee_month"], m["due_amount"]) for m in row["upcoming_months"]],
+                                 [("2026-02", "500.00"), ("2026-03", "0.00")])
+            self.assertEqual(len(january["months"]), 12)
+            self.assertEqual(january["summary"]["due_amount"], "60.00")
+            self.assertEqual(january["summary"]["collection_amount"], "340.00")
+            clock.now.return_value.date.return_value = date(2026, 2, 1)
+            february = dashboard("dashboard")
+            self.assertEqual(february["summary"]["due_amount"], "560.00")
+            self.assertEqual(february["months"], december["months"])
+            self.assertEqual(february["upcoming_months"], january["upcoming_months"])
+            clock.now.return_value.date.return_value = date(2026, 4, 1)
+            data = dashboard("dashboard")
+            self.assertEqual(dashboard("overview"), data)
         self.assertEqual(data["summary"], {
-            "student_count": 2, "invoice_amount": "900.00", "collection_amount": "430.00",
+            "fee_head_due_amount": "560.00", "carry_forward_due_amount": "0.00", "penalty_due_amount": "0.00",
+            "due_through_current_month": "560.00", "upcoming_due_amount": "0.00",
+            "student_count": 2, "invoice_amount": "900.00", "collection_amount": "340.00",
             "applied_amount": "340.00", "due_amount": "560.00", "collection_percentage": "37.78", "due_percentage": "62.22",
         })
+        self.assertEqual(data["upcoming_months"], [])
         self.assertEqual(len(data["months"]), 12)
         self.assertEqual(data["months"][0]["due_percentage"], "60.00")
         self.assertEqual(data["months"][1]["due_percentage"], "0.00")
@@ -429,19 +504,19 @@ class SessionFeeReportTests(unittest.TestCase):
         self.assertEqual(data["months"][-2]["due_amount"], "500.00")
         self.assertEqual(data["months"][-2]["collection_amount"], "0.00")
         self.assertEqual(data["classes"][0]["class_name"], "Test")
-        self.assertEqual(data["classes"][0]["collection_amount"], "430.00")
+        self.assertEqual(data["classes"][0]["collection_amount"], "340.00")
         self.assertEqual({s["section_name"]: s["due_amount"] for s in data["classes"][0]["sections"]},
                          {"B": "560.00", None: "0.00"})
-        self.assertEqual(data["months"][-1]["collection_amount"], "90.00")
+        self.assertEqual(data["months"][-1]["collection_amount"], "0.00")
         school_class = data["classes"][0]
         self.assertEqual(school_class["months"], data["months"])
         sections = {s["section_name"]: s["months"] for s in school_class["sections"]}
         self.assertEqual(sections["B"][0]["collection_percentage"], "40.00")
         self.assertEqual(sections["B"][0]["applied_amount"], "40.00")
-        self.assertEqual(sections["B"][0]["collection_amount"], "0.00")
+        self.assertEqual(sections["B"][0]["collection_amount"], "40.00")
         self.assertEqual(sections["B"][1]["collection_percentage"], "0.00")
-        self.assertEqual(sections["B"][1]["collection_amount"], "40.00")
-        self.assertEqual(sections["B"][-1]["collection_amount"], "90.00")
+        self.assertEqual(sections["B"][1]["collection_amount"], "0.00")
+        self.assertEqual(sections["B"][-1]["collection_amount"], "0.00")
         self.assertEqual(sections["B"][-1]["invoice_amount"], "0.00")
         self.assertEqual(sections[None][9]["collection_amount"], "300.00")
         from decimal import Decimal
@@ -451,12 +526,59 @@ class SessionFeeReportTests(unittest.TestCase):
             for field in ("invoice_amount", "collection_amount", "due_amount"):
                 self.assertEqual(sum(Decimal(rows[index][field]) for rows in sections.values()), Decimal(month[field]))
 
-    def test_dashboard_receipts_exceed_monthly_invoices(self):
+    def test_overdue_day_clamps_to_february_end(self):
+        from types import SimpleNamespace
+        from routers.session_fee_reports import overdue_months
+
+        session = SimpleNamespace(start_date=date(2026, 1, 1))
+        settings = SimpleNamespace(payment_due_day=31, generation_day=7)
+        months = ["2026-02"]
+        self.assertEqual(overdue_months(months, session, settings, date(2026, 2, 28)), set())
+        self.assertEqual(overdue_months(months, session, settings, date(2026, 3, 1)), {"2026-02"})
+
+    def test_dashboard_due_breakdown(self):
+        from decimal import Decimal
+        from types import SimpleNamespace
+        from routers.session_fee_reports import DashboardGroup
+
+        group = DashboardGroup(["2026-04", "2026-05"])
+        group.add(SimpleNamespace(
+            fee_month="2026-04", late_fee_paid_amount=Decimal("0"), payable_amount=Decimal("200"), due_amount=Decimal("140"), paid_amount=Decimal("60"),
+            carry_forward=SimpleNamespace(due_amount=Decimal("30")), penalty_due_amount=Decimal("10"),
+        ))
+        group.add(SimpleNamespace(
+            fee_month="2026-05", late_fee_paid_amount=Decimal("0"), payable_amount=Decimal("100"), due_amount=Decimal("55"), paid_amount=Decimal("45"),
+            carry_forward=None, penalty_due_amount=Decimal("5"),
+        ))
+        april, may = group.month_lists()["months"]
+        for row, principal, carry, penalty in ((april, 100, 30, 10), (may, 50, 0, 5), (group.summary(), 150, 30, 15)):
+            self.assertEqual(row["fee_head_due_amount"], principal)
+            self.assertEqual(row["carry_forward_due_amount"], carry)
+            self.assertEqual(row["penalty_due_amount"], penalty)
+            self.assertEqual(row["due_amount"], principal + carry + penalty)
+
+    def test_dashboard_half_paid_month_without_same_month_receipt(self):
+        student = self.make_student(1, 1, "HALF-PAID")
+        self.db.add(StudentFee(
+            school_id=1, academic_session_id=1, student_id=student, fee_month="2025-02",
+            total_amount=5200, net_amount=5200, paid_amount=2600, status="PARTIAL",
+        ))
+        self.db.commit()
+        response = self.client.get("/schools/student_fees/dashboard", params={"school_id": 1, "session_id": 1})
+        self.assertEqual(response.status_code, 200, response.text)
+        data = response.json()
+        for group in (data, data["classes"][0], data["classes"][0]["sections"][0]):
+            row = next(month for month in group["months"] if month["fee_month"] == "2025-02")
+            self.assertEqual(row["collection_percentage"], "50.00")
+            for key in ("paid_amount", "collection_amount", "applied_amount"):
+                self.assertEqual(row[key], "2600.00")
+
+    def test_dashboard_percentage_by_paid_fee_month(self):
         from decimal import Decimal
         from routers.session_fee_reports import DashboardTotals
 
-        result = DashboardTotals(Decimal("5200"), Decimal("17015"), Decimal("2600")).amounts()
-        self.assertEqual(result["collection_amount"], 17015)
-        self.assertEqual(result["applied_amount"], 2600)
-        self.assertEqual(result["collection_percentage"], 50)
-        self.assertEqual(result["due_percentage"], 50)
+        for invoice, paid in ((11200, 5600), (5200, 2600)):
+            result = DashboardTotals(Decimal(invoice), Decimal(paid), Decimal(invoice - paid)).amounts()
+            self.assertEqual(result["collection_amount"], paid)
+            self.assertEqual(result["collection_percentage"], 50)
+            self.assertEqual(result["due_percentage"], 50)

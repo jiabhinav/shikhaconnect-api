@@ -2,7 +2,7 @@ from decimal import Decimal
 
 from typing import Literal
 
-from pydantic import BaseModel, Field, PositiveInt
+from pydantic import BaseModel, Field, PositiveInt, computed_field
 
 
 class SessionFeeReportSummary(BaseModel):
@@ -134,30 +134,43 @@ class OutstandingReportResult(BaseModel):
 
 
 class DashboardAmounts(BaseModel):
+    fee_head_due_amount: Decimal = Field(description="Unpaid fee principal after discounts, excluding penalties and carry-forward")
+    carry_forward_due_amount: Decimal = Field(description="Unpaid balance carried into this session")
+    penalty_due_amount: Decimal = Field(description="Unpaid penalties, including those linked to fee heads")
     invoice_amount: Decimal
-    collection_amount: Decimal = Field(description="Paid receipts by payment date")
+    collection_amount: Decimal = Field(description="Payments allocated to the fee period, excluding late fees")
     applied_amount: Decimal = Field(description="Amount settled against this period's invoices")
     due_amount: Decimal
-    collection_percentage: Decimal = Field(description="Applied amount as a percentage of invoice amount")
+    collection_percentage: Decimal = Field(description="Percentage of fees paid for the fee period")
     due_percentage: Decimal
 
 
 class DashboardMonth(DashboardAmounts):
     fee_month: str
 
+    @computed_field
+    @property
+    def paid_amount(self) -> Decimal:
+        """Amount paid toward this fee month, excluding late fees."""
+        return self.collection_amount
+
 
 class DashboardSummary(DashboardAmounts):
+    upcoming_due_amount: Decimal = Field(description="Unpaid fees whose payment deadline has not passed")
+    due_through_current_month: Decimal = Field(description="Outstanding session fees past their payment deadline")
     student_count: int
 
 
 class DashboardSection(DashboardSummary):
     months: list[DashboardMonth]
+    upcoming_months: list[DashboardMonth]
     section_id: int | None
     section_name: str | None
 
 
 class DashboardClass(DashboardSummary):
     months: list[DashboardMonth]
+    upcoming_months: list[DashboardMonth]
     class_id: int | None
     class_name: str | None
     sections: list[DashboardSection]
@@ -168,4 +181,5 @@ class FeeDashboardResult(BaseModel):
     through_month: str | None
     summary: DashboardSummary
     months: list[DashboardMonth]
+    upcoming_months: list[DashboardMonth]
     classes: list[DashboardClass]

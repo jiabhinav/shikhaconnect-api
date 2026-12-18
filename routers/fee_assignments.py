@@ -171,7 +171,7 @@ def prepare_student_fee_payment(
 ):
     is_cheque = payload.payment_mode == PaymentMode.CHEQUE
     posted_at = payment_date or datetime.now(timezone.utc)
-    items, fee_head_paid, carry_forward_paid, penalty_paid, allocations, receipt_number = apply_student_fee_payment(
+    items, fee_head_paid, carry_forward_paid, penalty_paid, allocations, paid_heads, receipt_number = apply_student_fee_payment(
         db, school_id, session_id, payload, validate_only=is_cheque,
         imported_receipt=imported_receipt, eligible_months=eligible_months, payment_date=posted_at,
     )
@@ -189,7 +189,9 @@ def prepare_student_fee_payment(
         db.add(cheque)
         db.flush()
         db.refresh(cheque)
-        db.add(pending_cheque_receipt(cheque, posted_at))
+        receipt = pending_cheque_receipt(cheque, posted_at)
+        receipt.payment_details["fee_head_ids"] = sorted(paid_heads)
+        db.add(receipt)
         return StudentFeeChequeResult(message='Cheque payment recorded as pending', data=cheque,
                                       payment_source=cheque.source)
 
@@ -231,6 +233,8 @@ def apply_student_fee_payment(
     db, school_id, session_id, payload, *, validate_only=False, gateway_mode=None,
     imported_receipt=None, eligible_months=None, payment_date=None, source=None, pending_receipt=None,
 ):
+    paid_heads = set()
+    head_amounts = defaultdict(Decimal)
     payment_mode = gateway_mode or payload.payment_mode
     student = db.query(Student.id).filter_by(
         id=payload.student_id, school_id=school_id, session_id=session_id,
@@ -319,8 +323,15 @@ def apply_student_fee_payment(
         head_payment = min(remaining, max(Decimal('0.00'), head_due - discount_credit))
         penalty_payment = remaining - head_payment
         if penalty_payment > 0:
-            penalty_paid += allocate_penalty_payment(db, balance, penalty_payment, validate_only=validate_only)
+            penalty_paid += allocate_penalty_payment(db, balance, penalty_payment, validate_only=validate_only, paid_heads=paid_heads)
         if validate_only:
+            unallocated = head_payment
+            for head_id in sorted(key for key in due_by_head if key is not None):
+                if unallocated <= 0:
+                    break
+                if due_by_head[head_id] > 0:
+                    paid_heads.add(head_id)
+                    unallocated -= due_by_head[head_id]
             continue
         pending_discounts = [
             line.source_id for line in balance.fee_adjustment
@@ -368,6 +379,9 @@ def apply_student_fee_payment(
             if unallocated == 0:
                 break
             head_paid = min(unallocated, due_by_head.get(head.fee_head_id, Decimal("0.00")))
+            if head_paid > 0:
+                paid_heads.add(head.fee_head_id)
+                head_amounts[head.fee_head_id] += head_paid
             head.paid_amount += head_paid
             unallocated -= head_paid
         if unallocated:
@@ -434,8 +448,11 @@ def apply_student_fee_payment(
         receipt.payment_date = posted_at.astimezone(payment_timezone()).date()
         receipt.payment_at = posted_at
         receipt.payment_amount = collected_amount
-        receipt.payment_details = details.model_dump(mode="json")
-    return list(records.values()), fee_head_paid, carry_forward_paid, penalty_paid, allocations, receipt_number
+        receipt.payment_details = details.model_dump(mode="json") | {
+            "fee_head_ids": sorted(paid_heads),
+            "fee_head_amounts": {str(key): str(value) for key, value in head_amounts.items()},
+        }
+    return list(records.values()), fee_head_paid, carry_forward_paid, penalty_paid, allocations, paid_heads, receipt_number
 
 
 def next_fee_receipt_number(db, school_id, session_id):
@@ -506,7 +523,7 @@ def allocate_selected_months(balances, amount):
     return allocations
 
 
-def allocate_penalty_payment(db, balance, amount, *, validate_only):
+def allocate_penalty_payment(db, balance, amount, *, validate_only, paid_heads):
     penalty_ids = [line.source_id for line in balance.fee_adjustment if line.tag == 'penalty' and line.due_amount > 0]
     penalties = db.query(StudentFeeAdjustment).filter(StudentFeeAdjustment.id.in_(penalty_ids)).order_by(
         StudentFeeAdjustment.date, StudentFeeAdjustment.id,
@@ -514,6 +531,8 @@ def allocate_penalty_payment(db, balance, amount, *, validate_only):
     remaining = amount
     for penalty in penalties:
         paid = min(remaining, penalty.amount - penalty.paid_amount)
+        if paid > 0 and penalty.fee_head_id is not None:
+            paid_heads.add(penalty.fee_head_id)
         if not validate_only and paid > 0:
             penalty.paid_amount += paid
             if penalty.applied_at is None:

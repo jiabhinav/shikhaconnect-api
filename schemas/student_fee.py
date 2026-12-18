@@ -586,7 +586,37 @@ class FeePaymentStatusListResult(BaseModel):
         return sum((month.payable_amount for month in self.data), Decimal("0.00"))
 
 
+class PaymentListRequest(BaseModel):
+    school_id: int
+    session_id: int
+    start_date: date | None = None
+    end_date: date | None = None
+    source: Literal["all", "app", "web", "offline", "cashier"] = "all"
+    tag: Literal["all", "ALL", "Bulk", "Other"] = "all"
+    cashier_id: int | None = Field(None, gt=0)
+    class_id: int | None = Field(None, gt=0)
+    section_id: int | None = Field(None, gt=0)
+    fee_head_ids: list[Annotated[int, Field(gt=0, le=2147483647)]] | None = None
+    offset: int = Field(0, ge=0)
+    limit: int = Field(50, ge=1, le=200)
+
+    @field_validator("fee_head_ids", mode="before")
+    @classmethod
+    def split_head_ids(cls, values):
+        if isinstance(values, list):
+            return [part for value in values for part in (value.split(",") if isinstance(value, str) else [value])]
+        return values
+
+
+class PaymentListFeeHead(BaseModel):
+    fee_head_id: int
+    fee_head_name: str
+    paid_amount: Decimal
+
+
 class PaymentListRow(BaseModel):
+    is_bulk: bool
+    fee_heads: list[PaymentListFeeHead] = Field(description="Principal paid per fee head on this receipt. Empty when no verified split is available.")
     receipt_id: int
     receipt_number: str | None
     status: ReceiptStatus
@@ -610,10 +640,21 @@ class PaymentMethodTotal(BaseModel):
 
 
 class PaymentListSummary(BaseModel):
-    total_amount: Decimal = Field(description="Paid receipts plus pending cheques. Bounced cheques are excluded.")
+    fee_heads: list[PaymentListFeeHead] = Field(
+        description="Verified principal payments per fee head across all matching paid receipts before pagination."
+    )
+    total_amount: Decimal = Field(description="Paid receipts plus pending cheques, excluding bounced cheques.")
+    bulk_payment_amount: Decimal = Field(description="Bulk payments including pending cheques")
+    other_payment_amount: Decimal = Field(description="Non-bulk payments including pending cheques")
+    pending_cheque_amount: Decimal
+    fee_head_total: Decimal
+    carry_forward_paid_amount: Decimal
+    penalty_paid_amount: Decimal
+    late_fee_paid_amount: Decimal
+    unallocated_amount: Decimal = Field(description="Paid amount without a verified breakdown.")
     cash: PaymentMethodTotal
     online: PaymentMethodTotal
-    cheque: PaymentMethodTotal = Field(description="Paid and pending cheques. All percentages use paid payments plus pending cheques.")
+    cheque: PaymentMethodTotal = Field(description="Cleared and pending cheques.")
     bank_deposit: PaymentMethodTotal
     other: PaymentMethodTotal
 

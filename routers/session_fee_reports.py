@@ -56,11 +56,11 @@ def overdue_months(months, session, settings, today):
         last_day = monthrange(year, number)[1]
         if settings is None:
             due_date = min(date(year, number, last_day), session.end_date)
-            overdue = today > due_date
         else:
-            generation = max(date(year, number, min(last_day, settings.generation_day)), session.start_date)
-            overdue = (today - generation).days > settings.payment_due_day
-        if overdue:
+            # Legacy school settings allow zero and values beyond the month's length.
+            day = max(1, min(last_day, settings.payment_due_day))
+            due_date = max(session.start_date, date(year, number, day))
+        if today > due_date:
             result.add(month)
     return result
 
@@ -530,54 +530,61 @@ class DashboardTotals:
     invoice: Decimal = ZERO
     collected: Decimal = ZERO
     due: Decimal = ZERO
+    carry_forward_due: Decimal = ZERO
+    penalty_due: Decimal = ZERO
 
     def add(self, balance):
-        self.invoice += balance.payable_amount
+        if balance.carry_forward is not None:
+            self.carry_forward_due += balance.carry_forward.due_amount
+        self.penalty_due += balance.penalty_due_amount
+        self.collected += balance.paid_amount - balance.late_fee_paid_amount
+        self.invoice += balance.payable_amount - balance.late_fee_paid_amount
         self.due += balance.due_amount
 
     def amounts(self):
-        # Receipt dates can differ from the invoice months covered by a payment.
-        applied = self.invoice - self.due
-        collected_pct = (applied * 100 / self.invoice).quantize(Decimal("0.01")) if self.invoice else ZERO
+        def percentage(amount):
+            return (amount * 100 / self.invoice).quantize(Decimal("0.01")) if self.invoice else ZERO
+
         return {
             "invoice_amount": self.invoice,
             "collection_amount": self.collected,
-            "applied_amount": applied,
+            "applied_amount": self.collected,
             "due_amount": self.due,
-            "collection_percentage": collected_pct,
-            "due_percentage": Decimal("100.00") - collected_pct if self.invoice else ZERO,
+            # The balance already includes head-linked penalties and all discounts.
+            "fee_head_due_amount": self.due - self.carry_forward_due - self.penalty_due,
+            "carry_forward_due_amount": self.carry_forward_due,
+            "penalty_due_amount": self.penalty_due,
+            "collection_percentage": percentage(self.collected),
+            "due_percentage": percentage(self.due),
         }
 
 
 class DashboardGroup:
-    def __init__(self, months):
+    def __init__(self, months, upcoming_months=()):
         self.student_count = 0
         self.total = DashboardTotals()
         self.monthly = {month: DashboardTotals() for month in months}
+        self.upcoming_months = frozenset(upcoming_months)
 
     def add(self, balance):
         self.total.add(balance)
         self.monthly[balance.fee_month].add(balance)
 
     def summary(self):
-        return {"student_count": self.student_count, **self.total.amounts()}
+        upcoming = sum((self.monthly[m].due for m in self.upcoming_months), ZERO)
+        return {
+            "student_count": self.student_count,
+            **self.total.amounts(),
+            "due_through_current_month": self.total.due - upcoming,
+            "upcoming_due_amount": upcoming,
+        }
 
-    def month_rows(self):
-        return [{"fee_month": month, **values.amounts()} for month, values in self.monthly.items()]
-
-
-def paid_receipts_by_month(db, school_id, session_id, start, end):
-    receipt = StudentFeeReceipt
-    year = extract("year", receipt.payment_date)
-    month = extract("month", receipt.payment_date)
-    rows = db.query(receipt.student_id, year, month, func.sum(receipt.payment_amount)).filter(
-        receipt.school_id == school_id, receipt.session_id == session_id,
-        receipt.status == "PAID", receipt.payment_date.between(start, end),
-    ).group_by(receipt.student_id, year, month)
-    totals = defaultdict(dict)
-    for student_id, y, m, amount in rows:
-        totals[student_id][f"{int(y):04d}-{int(m):02d}"] = amount
-    return totals
+    def month_lists(self):
+        rows = [{"fee_month": month, **values.amounts()} for month, values in self.monthly.items()]
+        return {
+            "months": rows,
+            "upcoming_months": [row for row in rows if row["fee_month"] in self.upcoming_months],
+        }
 
 
 @router.get("/student_fees/overview", response_model=FeeDashboardResult, summary="Fee management overview")
@@ -588,19 +595,23 @@ def fee_dashboard(
     student_type: Literal["active", "all", "left"] = "active",
     db: Session = Depends(payment_list_school),
 ):
-    """Show totals and monthly fees for the full academic session.
+    """Show school, class and section totals for the full session.
 
-    School, class and section monthly breakdowns cover the entire session, including future fees.
-    Collections use PAID receipts by payment date within the session, including cheques only after clearance.
+    Only summary.due_amount is limited to fee months through the current calendar month.
+    Invoices and collections exclude late fees and retain penalties.
+    Collections follow the fee months covered by each payment, regardless of receipt date.
     Applied amount is the portion of invoices settled for the fee period.
-    Percentages show the applied and outstanding shares of invoices, both zero without invoices.
     """
     session = db.query(SchoolSession).filter_by(id=session_id, school_id=school_id).one()
-    months = list(session_months(session.start_date, session.end_date))
-    receipts = paid_receipts_by_month(db, school_id, session_id, session.start_date, session.end_date)
-    summary = DashboardGroup(months)
-    classes = defaultdict(lambda: DashboardGroup(months))
-    sections = defaultdict(lambda: defaultdict(lambda: DashboardGroup(months)))
+    today = datetime.now(payment_timezone()).date()
+    current_month = today.strftime("%Y-%m")
+    all_months = list(session_months(session.start_date, session.end_date))
+    settings = late_fee_settings(db, {"school_id": school_id, "session_id": session_id})
+    overdue = overdue_months(all_months, session, settings, today)
+    upcoming_months = [month for month in all_months if month not in overdue]
+    summary = DashboardGroup(all_months, upcoming_months)
+    classes = defaultdict(lambda: DashboardGroup(all_months, upcoming_months))
+    sections = defaultdict(lambda: defaultdict(lambda: DashboardGroup(all_months, upcoming_months)))
     students = filter_students(
         session_students(db, school_id, session_id), None, None, student_type, None,
     ).outerjoin(Section, and_(
@@ -617,26 +628,26 @@ def fee_dashboard(
         groups = (summary, classes[class_key], sections[class_key][section_key])
         for group in groups:
             group.student_count += 1
-            for month, amount in receipts.get(student.id, {}).items():
-                group.total.collected += amount
-                group.monthly[month].collected += amount
         for balance in fee_payment_months(
-            db, school_id, session_id, student.id, months=months, match_student_assignment=True,
+            db, school_id, session_id, student.id, match_student_assignment=True,
         ):
             for group in groups:
                 group.add(balance)
 
     return {
         "start_month": session.start_date.strftime("%Y-%m"),
-        "through_month": months[-1],
-        "summary": summary.summary(),
-        "months": summary.month_rows(),
+        "through_month": all_months[-1],
+        "summary": {
+            **summary.summary(),
+            "due_amount": sum((row.due for month, row in summary.monthly.items() if month <= current_month), ZERO),
+        },
+        **summary.month_lists(),
         "classes": [
             {
                 "class_id": key[0], "class_name": key[1], **values.summary(),
-                "months": values.month_rows(),
+                **values.month_lists(),
                 "sections": [
-                    {"section_id": sid, "section_name": name, **totals.summary(), "months": totals.month_rows()}
+                    {"section_id": sid, "section_name": name, **totals.summary(), **totals.month_lists()}
                     for (sid, name), totals in sections[key].items()
                 ],
             }

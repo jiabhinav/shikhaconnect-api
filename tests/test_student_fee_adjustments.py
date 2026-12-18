@@ -754,6 +754,7 @@ class StudentFeeDiscountTests(unittest.TestCase):
         self.assertNotIn('cheque_payment_list', payments['summary'])
         self.assertEqual(payments['summary']['cheque'], {'amount': '70.00', 'percentage': '100.00'})
         self.assertEqual(payments['summary']['total_amount'], '70.00')
+        self.assertEqual(payments['summary']['pending_cheque_amount'], '70.00')
         from routers.session_fee_reports import collection_totals
         self.assertEqual(collection_totals(self.db, 1, 1)['cheque_collection'], 0)
         self.assertEqual(self.client.get(url, params=student_scope).json()['data'][0]['paid_amount'], '0.00')
@@ -800,6 +801,7 @@ class StudentFeeDiscountTests(unittest.TestCase):
         mixed = self.client.get(f'{url}/payment_list', params=scope | {'source': 'cashier', 'limit': 1}).json()
         self.assertEqual(mixed['summary']['cheque']['amount'], '140.00')
         self.assertEqual(mixed['summary']['total_amount'], '140.00')
+        self.assertEqual(mixed['summary']['pending_cheque_amount'], '70.00')
         excess = self.client.patch(second_url, params=scope, json={'status': 'SUCCESS'})
         self.assertEqual(excess.status_code, 422, excess.text)
         bounced = self.client.patch(second_url, params=scope, json={'status': 'BOUNCED'})

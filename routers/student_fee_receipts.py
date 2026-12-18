@@ -1,25 +1,27 @@
 import re
+from collections import defaultdict
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import and_, case, func, or_
+from sqlalchemy import JSON, Integer, String, and_, case, cast, func, or_, select, type_coerce
 from sqlalchemy.orm import Session
 
 from dependencies.auth import get_current_user
 from dependencies.db import get_db_session
+from models.fee_head import FeeHead
 from models.school import School
 from models.class_section import SchoolClass, Section
 from models.school_mapping import SchoolMapping, SchoolMappingStatus
 from models.student import Student
-from models.student_fee import StudentFee, StudentFeeChequePayment, StudentFeeReceipt
+from models.student_fee import StudentFee, StudentFeeHead, StudentFeeChequePayment, StudentFeeReceipt
 from models.staff import Staff
 from models.user import LoginUser, User, UserRole, UserStatus
-from routers.fee_structures import fee_structure_school
+from routers.fee_structures import fee_school, fee_structure_school
 from schemas.enums import PaymentMode
 from schemas.student_fee import (
-    CashierListResult, ChequePaymentScreenResult, PaymentListResult, StudentFeeChequeResponse, StudentFeeReceiptListResult,
+    CashierListResult, ChequePaymentScreenResult, PaymentListRequest, PaymentListResult, StudentFeeChequeResponse, StudentFeeReceiptListResult,
     FeeStudentSearchResult, StudentPaymentHistoryResult, display_payment_timestamp,
 )
 from utils.dates import payment_timezone
@@ -304,25 +306,52 @@ def student_payment_history(
     return {"offset": offset, "limit": limit, "data": data}
 
 
+def receipt_matches_heads(db, ids):
+    receipt = StudentFeeReceipt
+    expand = func.json_each if db.get_bind().dialect.name == "sqlite" else func.json_array_elements
+    heads = expand(receipt.payment_details["fee_head_ids"]).table_valued("value")
+    exact = select(1).select_from(heads).where(
+        cast(cast(heads.c.value, String), Integer).in_(ids)
+    ).correlate(receipt).exists()
+
+    # Older receipts only recorded months, so use paid heads in those months.
+    months = expand(receipt.payment_details["payment_data"]).table_valued("value")
+    legacy = select(1).select_from(months).join(
+        StudentFee, StudentFee.fee_month == type_coerce(months.c.value, JSON)["fee_month"].as_string(),
+    ).join(StudentFeeHead, StudentFeeHead.student_fee_id == StudentFee.id).where(
+        StudentFee.school_id == receipt.school_id,
+        StudentFee.academic_session_id == receipt.session_id,
+        StudentFee.student_id == receipt.student_id,
+        StudentFeeHead.paid_amount > 0,
+        StudentFeeHead.fee_head_id.in_(ids),
+    ).correlate(receipt).exists()
+    return or_(exact, and_(receipt.payment_details["fee_head_ids"].as_string().is_(None), legacy))
+
+
+@router.post("/student_fees/payment_list", response_model=PaymentListResult)
+def post_student_fee_payments(
+    payload: PaymentListRequest,
+    db: Session = Depends(get_db_session),
+    user: User = Depends(get_current_user),
+):
+    fee_school(payload.school_id, db, user)
+    fee_structure_school(payload.school_id, payload.session_id, db)
+    require_payment_access(payload.school_id, db, user)
+    return build_payment_list(db, **payload.model_dump())
+
+
 @router.get("/student_fees/payment_list", response_model=PaymentListResult)
 def list_student_fee_payments(
-    school_id: int,
-    session_id: int,
-    start_date: date | None = None,
-    end_date: date | None = None,
-    source: Literal["all", "app", "web", "offline", "cashier"] = "all",
-    cashier_id: int | None = Query(None, gt=0),
-    class_id: int | None = Query(None, gt=0),
-    section_id: int | None = Query(None, gt=0),
-    offset: int = Query(0, ge=0),
-    limit: int = Query(50, ge=1, le=200),
+    filters: PaymentListRequest = Query(),
     db: Session = Depends(payment_list_school),
 ):
-    """Without dates, list the full session for cashiers and today for other sources."""
-    if start_date is None and end_date is None:
-        if source != "cashier":
-            start_date = end_date = datetime.now(payment_timezone()).date()
-    else:
+    """Repeat fee_head_ids or comma-separate them. Matching receipts count in full."""
+    return build_payment_list(db, **filters.model_dump())
+
+
+def build_payment_list(db, *, school_id, session_id, start_date, end_date, source, tag,
+                       cashier_id, class_id, section_id, fee_head_ids, offset, limit):
+    if start_date is not None or end_date is not None:
         start_date = start_date or end_date
         end_date = end_date or start_date
         if start_date > end_date:
@@ -353,15 +382,30 @@ def list_student_fee_payments(
     if section_id is not None:
         query = query.filter(Student.section_id == section_id)
 
+    is_bulk = func.lower(func.trim(func.coalesce(receipt.tag, ""))).in_(("bulk", "bulk upload"))
+    if tag == "Bulk":
+        query = query.filter(is_bulk)
+    elif tag == "Other":
+        query = query.filter(~is_bulk)
+    if fee_head_ids:
+        query = query.filter(receipt_matches_heads(db, set(fee_head_ids)))
+
     groups = query.with_entities(
-        receipt.payment_mode, receipt.status, func.count(receipt.id), func.sum(receipt.payment_amount),
-    ).group_by(receipt.payment_mode, receipt.status).all()
+        receipt.payment_mode, receipt.status, is_bulk, func.count(receipt.id), func.sum(receipt.payment_amount),
+    ).group_by(receipt.payment_mode, receipt.status, is_bulk).all()
     amounts = {name: Decimal("0.00") for name in ("cash", "online", "cheque", "bank_deposit", "other")}
     total_records = 0
-    for mode, status, count, amount in groups:
+    pending = Decimal("0.00")
+    bulk_amount = Decimal("0.00")
+    for mode, status, bulk, count, amount in groups:
         total_records += count
-        if status == "PAID" or (mode == PaymentMode.CHEQUE and status == "PENDING"):
-            amounts[PAYMENT_METHOD_GROUPS.get(mode, "other")] += amount
+        if mode == PaymentMode.CHEQUE and status == "PENDING":
+            pending += amount
+        elif status != "PAID":
+            continue
+        amounts[PAYMENT_METHOD_GROUPS.get(mode, "other")] += amount
+        if bulk:
+            bulk_amount += amount
 
     total_amount = sum(amounts.values(), Decimal("0.00"))
     summary = {
@@ -381,7 +425,7 @@ def list_student_fee_payments(
     )).with_entities(
         receipt.id, receipt.receipt_number, receipt.status, receipt.payment_date, receipt.student_id,
         receipt.payment_mode, receipt.payment_amount, receipt.collected_by,
-        receipt.payment_details["description"].as_string().label("notes"),
+        receipt.payment_details, is_bulk.label("is_bulk"),
         Student.admission_number, Student.first_name, Student.middle_name, Student.last_name,
         Student.father_name, SchoolClass.name.label("class_name"), Section.name.label("section_name"),
         payment_source.label("source"),
@@ -389,17 +433,157 @@ def list_student_fee_payments(
         receipt.payment_date.desc(), receipt.payment_at.desc().nulls_last(), receipt.id.desc(),
     )
     rows = payments.offset(offset).limit(limit).all()
+    # Keep only page-level details while accumulating totals across all matching receipts.
+    breakdowns = {row.id: [] for row in rows}
+    head_totals = defaultdict(Decimal)
+    head_names = {}
+    extras = {key: Decimal("0.00") for key in (
+        "carry_forward_paid_amount", "penalty_paid_amount", "late_fee_paid_amount",
+    )}
+    paid_rows = query.filter(receipt.status == "PAID").with_entities(
+        receipt.id, receipt.student_id, receipt.status, receipt.payment_details, receipt.payment_amount,
+    )
+    for batch in db.execute(paid_rows.statement.execution_options(yield_per=500)).partitions(500):
+        for row in batch:
+            for key in extras:
+                extras[key] += Decimal(str((row.payment_details or {}).get(key) or 0))
+        for receipt_id, heads in payment_head_breakdowns(db, school_id, session_id, batch).items():
+            if receipt_id in breakdowns:
+                breakdowns[receipt_id] = heads
+            for head in heads:
+                head_id = head["fee_head_id"]
+                head_names[head_id] = head["fee_head_name"]
+                head_totals[head_id] += head["paid_amount"]
+    summary.update(extras)
+    summary["bulk_payment_amount"] = bulk_amount
+    summary["other_payment_amount"] = total_amount - bulk_amount
+    summary["pending_cheque_amount"] = pending
+    summary["fee_head_total"] = sum(head_totals.values(), Decimal("0.00"))
+    summary["unallocated_amount"] = total_amount - pending - summary["fee_head_total"] - sum(extras.values())
+    summary["fee_heads"] = [
+        {"fee_head_id": key, "fee_head_name": head_names[key], "paid_amount": head_totals[key]}
+        for key in sorted(head_totals, key=lambda key: (head_names[key].casefold(), key))
+    ]
 
     return {
         "total": total_records,
         "offset": offset,
         "limit": limit,
         "summary": {"total_amount": total_amount, **summary},
-        "data": [payment_list_row(row) for row in rows],
+        "data": [payment_list_row(row, breakdowns[row.id]) for row in rows],
     }
 
 
-def payment_list_row(row):
+def legacy_head_splits(db, school_id, session_id, legacy):
+    """Recover the part of each monthly ledger paid by this specific receipt."""
+    lines = db.query(
+        StudentFee.student_id, StudentFee.fee_month, StudentFee.paid_amount, StudentFee.late_fee_amount,
+        StudentFeeHead.fee_head_id, StudentFeeHead.paid_amount,
+    ).join(StudentFeeHead, StudentFeeHead.student_fee_id == StudentFee.id).filter(
+        StudentFee.school_id == school_id, StudentFee.academic_session_id == session_id,
+        StudentFee.student_id.in_({student for student, _, _ in legacy.values()}),
+        StudentFeeHead.paid_amount > 0,
+    ).order_by(StudentFeeHead.id)
+    by_month = defaultdict(dict)
+    paid = {}
+    for student, month, total, late, head, amount in lines:
+        by_month[student, month][head] = amount
+        paid[student, month] = total - late
+
+    # Include snapshots outside the report window to find the previous payment,
+    # even when a selected receipt covers several months or was backdated.
+    history = db.query(StudentFeeReceipt.student_id, StudentFeeReceipt.payment_details).filter(
+        StudentFeeReceipt.school_id == school_id, StudentFeeReceipt.session_id == session_id,
+        StudentFeeReceipt.student_id.in_({student for student, _ in by_month}),
+        StudentFeeReceipt.status == "PAID",
+    )
+    snapshots = defaultdict(list)
+    for student, details in history:
+        for item in (details or {}).get("payment_data") or []:
+            key = (student, item.get("fee_month"))
+            if key in by_month and item.get("paid_amount") is not None:
+                snapshots[key].append(Decimal(str(item["paid_amount"])) - Decimal(str(item.get("late_fee_amount") or 0)))
+
+    # The first posting uses insertion order. Reloaded heads use fee_head_id order.
+    # Do not infer intervals when other charges are mixed into the monthly balance.
+    intervals = {}
+    for key, heads in by_month.items():
+        if sum(heads.values()) != paid[key]:
+            continue
+        remaining = heads.copy()
+        previous = Decimal("0.00")
+        for end in sorted(set(snapshots[key])):
+            if end <= previous or end > paid[key]:
+                continue
+            amount = end - previous
+            allocation = {}
+            for head in (sorted(remaining) if previous else remaining):
+                part = min(remaining[head], amount)
+                if part > 0:
+                    allocation[head] = part
+                    remaining[head] -= part
+                    amount -= part
+                if not amount:
+                    break
+            intervals[key, end] = allocation
+            previous = end
+
+    recovered = {}
+    for receipt_id, (student, items, principal) in legacy.items():
+        amounts = defaultdict(Decimal)
+        for item in items:
+            key = (student, item["fee_month"])
+            end = Decimal(str(item.get("paid_amount") or 0)) - Decimal(str(item.get("late_fee_amount") or 0))
+            for head, part in intervals.get((key, end), by_month[key]).items():
+                amounts[head] += part
+        if sum(amounts.values()) == principal:
+            recovered[receipt_id] = amounts
+    return recovered
+
+
+def payment_head_breakdowns(db, school_id, session_id, rows):
+    splits = {row.id: {} for row in rows}
+    legacy = {}
+    for row in rows:
+        details = row.payment_details or {}
+        if row.status != "PAID":
+            continue
+        if "fee_head_amounts" in details:
+            splits[row.id] = {int(k): Decimal(v) for k, v in details["fee_head_amounts"].items()}
+            continue
+        principal = details.get("fee_head_paid_amount")
+        if principal is None:
+            principal = row.payment_amount - sum(Decimal(str(details.get(key) or 0)) for key in (
+                "carry_forward_paid_amount", "penalty_paid_amount", "late_fee_paid_amount",
+            ))
+        principal = Decimal(str(principal))
+        if principal <= 0:
+            continue
+        ids = details.get("fee_head_ids") or []
+        if len(ids) == 1 and details.get("fee_head_paid_amount") is not None:
+            splits[row.id] = {int(ids[0]): principal}
+        else:
+            snapshots = [item for item in details.get("payment_data") or [] if item.get("fee_month")]
+            if snapshots:
+                legacy[row.id] = (row.student_id, snapshots, principal)
+
+    if legacy:
+        splits.update(legacy_head_splits(db, school_id, session_id, legacy))
+
+    head_ids = {head for split in splits.values() for head in split}
+    names = dict(db.query(FeeHead.id, FeeHead.fee_head_name).filter(
+        FeeHead.school_id == school_id, FeeHead.session_id == session_id, FeeHead.id.in_(head_ids),
+    ).all()) if head_ids else {}
+    return {
+        receipt_id: [
+            {"fee_head_id": head, "fee_head_name": names[head], "paid_amount": paid.quantize(Decimal("0.01"))}
+            for head, paid in sorted(split.items()) if head in names
+        ]
+        for receipt_id, split in splits.items()
+    }
+
+
+def payment_list_row(row, fee_heads):
     return {
         "receipt_id": row.id,
         "status": row.status,
@@ -414,7 +598,9 @@ def payment_list_row(row):
         "payment_method": row.payment_mode,
         "amount": row.payment_amount,
         "collected_by": row.collected_by,
-        "notes": row.notes,
+        "notes": (row.payment_details or {}).get("description"),
+        "is_bulk": row.is_bulk,
+        "fee_heads": fee_heads,
         "source": row.source,
     }
 
